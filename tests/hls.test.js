@@ -8,8 +8,10 @@ import {
   parseIvHex,
   parseMasterPlaylist,
   parseMediaPlaylist,
+  pickAudioRendition,
   pickVariant,
   sequenceToIv,
+  variantKey,
 } from '../lib/hls.js';
 
 const MASTER = `#EXTM3U
@@ -50,6 +52,40 @@ test('parseMasterPlaylist resolves variants and metadata', () => {
   assert.equal(variants[1].bandwidth, 2800000);
   assert.equal(variants[1].averageBandwidth, 2500000);
   assert.match(describeVariant(variants[1]), /1080p/);
+});
+
+test('parseMasterPlaylist and pickAudioRendition expose alternate audio', () => {
+  const text = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Music",LANGUAGE="und",URI="audio/music.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,CODECS="vp09.00.10.08,opus",AUDIO="aud"
+video/index.m3u8
+`;
+  const parsed = parseMasterPlaylist(text, 'https://cdn.example.com/master.m3u8');
+  assert.equal(parsed.media.length, 2);
+  assert.equal(parsed.media[0].default, true);
+  assert.equal(parsed.media[1].uri, 'https://cdn.example.com/audio/music.m3u8');
+  assert.equal(parsed.variants[0].audioGroup, 'aud');
+  const rendition = pickAudioRendition(parsed.media, parsed.variants[0].audioGroup);
+  assert.equal(rendition.name, 'Music');
+  assert.equal(rendition.uri, 'https://cdn.example.com/audio/music.m3u8');
+});
+
+test('pickVariant keeps the highest real bitrate at the same resolution', () => {
+  const text = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="vp09.00.40.08,mp4a.40.2"
+vp9.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"
+avc.m3u8
+`;
+  const { variants } = parseMasterPlaylist(text, 'https://cdn.example.com/master.m3u8');
+  assert.equal(pickVariant(variants).codecs, 'vp09.00.40.08,mp4a.40.2');
+  assert.equal(pickVariant(variants).url, 'https://cdn.example.com/vp9.m3u8');
+  assert.equal(variants[0].bandwidth, 4000000);
+  assert.equal(
+    variantKey(variants[0]),
+    '1920|1080|4000000|vp09.00.40.08,mp4a.40.2',
+  );
 });
 
 test('pickVariant prefers highest bandwidth and respects maxHeight', () => {

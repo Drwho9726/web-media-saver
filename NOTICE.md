@@ -24,10 +24,15 @@
 - 用途：仅在 offscreen 文档中把下载到本地的视频轨/音频轨重新封装为一个 MP4；不参与网络请求，不上传数据。
 - MPL-2.0 是文件级弱 copyleft：本项目自己的代码仍为 MIT；该 vendored 文件及其修改（如有）继续适用 MPL-2.0。上游源代码可通过上述仓库获取。
 
+## 独立实现声明
+
+本项目的 Bilibili 适配器是独立实现，未复制 Video DownloadHelper 的源代码。VDH 仅用于本机行为分析；WBI 签名使用 Bilibili 社区公开算法并由本项目实现，MD5 按 RFC 1321 实现。详见 [docs/PROVENANCE.md](docs/PROVENANCE.md)。
+
 ## 商标与平台
 
 - **Video DownloadHelper** 是其权利人的产品与商标。本项目是一个独立的开源实现，覆盖类似的“嗅探 → 下载”工作流，但**没有**使用其源代码、图标、品牌素材或服务，也与其无关联、未获其背书。
 - **Google Chrome**、**Chrome Web Store** 是 Google LLC 的商标。
+- **哔哩哔哩 / Bilibili** 是其权利人的商标。本项目与哔哩哔哩无关联；Bilibili 适配器只使用用户浏览器页面已经获得的 playurl 数据，不包含其客户端代码，也不破解签名、付费或 DRM。
 - 文中出现的站点名称、平台名称和流媒体格式名称归各自权利人所有。
 - 本项目不隶属于任何流媒体平台，也不代表其立场。
 

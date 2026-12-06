@@ -160,6 +160,21 @@ test('selectDashTracks picks video quality and separate audio', () => {
   assert.equal(capped.video.id, 'v360');
 });
 
+test('selectDashTracks prefers AVC over VP9 at the same resolution', () => {
+  const xml = mpd(`
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="24000" duration="48000" initialization="$RepresentationID$/init.mp4" media="$RepresentationID$/$Number$.m4s"/>
+      <Representation id="vp9" bandwidth="4000000" width="1920" height="1080" codecs="vp09.00.40.08"/>
+      <Representation id="avc" bandwidth="2000000" width="1920" height="1080" codecs="avc1.640028"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4" codecs="mp4a.40.2">
+      <SegmentTemplate timescale="48000" duration="96000" initialization="a/init.mp4" media="a/$Number$.m4s"/>
+      <Representation id="a128" bandwidth="128000"/>
+    </AdaptationSet>`);
+  const selection = selectDashTracks(parseMpd(xml, MPD_URL));
+  assert.equal(selection.video.id, 'avc');
+});
+
 test('selectDashTracks treats video with audio codecs as muxed', () => {
   const xml = mpd(`
     <AdaptationSet contentType="video" mimeType="video/mp4" codecs="avc1.4d401e,mp4a.40.2">

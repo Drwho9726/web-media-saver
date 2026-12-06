@@ -21,6 +21,10 @@ let refreshTimer = null;
 let toastTimer = null;
 const jobStates = new Map();
 const dismissedErrors = new Set();
+/** item id -> {status:'loading'|'ready'|'error', qualities:Array, selected:number, error:string} */
+const qualityState = new Map();
+/** HLS item id -> {status, qualities, selected (variantKey), error} */
+const hlsQualityState = new Map();
 
 void init();
 
@@ -46,6 +50,7 @@ async function init() {
   el.clearTab.addEventListener('click', clearTab);
   el.resumeDetection.addEventListener('click', resumeDetection);
   el.mediaList.addEventListener('click', onMediaClick);
+  el.mediaList.addEventListener('change', onQualityChange);
   el.jobs.addEventListener('click', onJobsClick);
 
   chrome.runtime.onMessage.addListener(onMessage);
@@ -139,7 +144,7 @@ function render() {
     } else {
       strong.textContent = 'No media detected yet';
       hint.textContent =
-        'Start playback on this page, then reopen this panel. HLS playlists, DASH manifests and direct audio/video requests are detected automatically.';
+        'Start playback on this page, then reopen this panel. HLS playlists, DASH manifests, Bilibili playurl responses and direct audio/video requests are detected automatically.';
     }
   }
 }
@@ -164,7 +169,9 @@ function buildItem(item) {
   const title = document.createElement('div');
   title.className = 'media-title';
   title.textContent =
-    item.serverFilename || basenameFromUrl(item.url) || item.pageTitle || 'Media file';
+    item.kind === 'bilibili'
+      ? item.pageTitle || 'Bilibili video'
+      : item.serverFilename || basenameFromUrl(item.url) || item.pageTitle || 'Media file';
   title.title = title.textContent;
 
   const meta = document.createElement('div');
@@ -186,9 +193,19 @@ function buildItem(item) {
 
   const url = document.createElement('div');
   url.className = 'media-url';
-  url.textContent = item.url;
-  url.title = item.url;
+  url.textContent =
+    item.kind === 'bilibili'
+      ? 'Bilibili playurl · DASH video + audio'
+      : item.url;
+  url.title = item.kind === 'bilibili' ? item.pageUrl || item.url : item.url;
   main.appendChild(url);
+
+  if (item.kind === 'bilibili') {
+    main.appendChild(buildQualityRow(item));
+  } else if (item.kind === 'hls') {
+    const row = buildHlsQualityRow(item);
+    if (row) main.appendChild(row);
+  }
 
   head.append(main);
   li.appendChild(head);
@@ -212,6 +229,8 @@ function buildItem(item) {
     download.textContent = 'Download';
     if (item.kind === 'dash') {
       download.title = 'Video and audio tracks are muxed locally into one MP4.';
+    } else if (item.kind === 'bilibili') {
+      download.title = 'Bilibili video and audio are downloaded and muxed locally into one MP4.';
     }
   }
 
@@ -231,20 +250,221 @@ function buildItem(item) {
   remove.setAttribute('aria-label', 'Remove from list');
   remove.textContent = '×';
 
-  actions.append(download, copy, remove);
+  actions.append(download);
+  if (item.kind !== 'bilibili') actions.append(copy);
+  actions.append(remove);
   li.appendChild(actions);
   return li;
+}
+
+function buildQualityRow(item) {
+  const row = document.createElement('div');
+  row.className = 'quality-row';
+
+  const label = document.createElement('label');
+  label.className = 'quality-label';
+  label.textContent = 'Quality';
+  label.htmlFor = `quality-${item.id}`;
+
+  const select = document.createElement('select');
+  select.className = 'quality-select';
+  select.id = `quality-${item.id}`;
+  select.dataset.itemId = item.id;
+  select.setAttribute('aria-label', 'Actual Bilibili video quality');
+
+  const state = qualityState.get(item.id);
+  if (!state) {
+    qualityState.set(item.id, {
+      status: 'loading',
+      qualities: [],
+      selected: 0,
+      error: '',
+    });
+    select.disabled = true;
+    select.appendChild(new Option('Reading actual tracks…', ''));
+    // Defer until the current render pass has finished.
+    queueMicrotask(() => void loadQualities(item));
+  } else if (state.status === 'loading') {
+    select.disabled = true;
+    select.appendChild(new Option('Reading actual tracks…', ''));
+  } else if (state.status === 'error') {
+    select.disabled = true;
+    const option = new Option('Best available (automatic)', '');
+    option.title = state.error || '';
+    select.appendChild(option);
+    select.title = state.error || '';
+  } else if (!state.qualities.length) {
+    select.disabled = true;
+    select.appendChild(new Option('Single file · quality not selectable', ''));
+  } else {
+    for (const quality of state.qualities) {
+      select.appendChild(new Option(quality.label, String(quality.qualityId)));
+    }
+    const selected = state.qualities.some(
+      (quality) => Number(quality.qualityId) === Number(state.selected),
+    )
+      ? Number(state.selected)
+      : Number(state.qualities[0].qualityId);
+    state.selected = selected;
+    select.value = String(selected);
+    select.disabled = false;
+    select.title = state.qualities
+      .map((quality) => quality.label)
+      .join('\n');
+  }
+
+  row.append(label, select);
+  return row;
+}
+
+async function loadQualities(item) {
+  const state = qualityState.get(item.id);
+  if (!state || state.status !== 'loading') return;
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: MSG.BILI_QUALITIES,
+      tabId,
+      id: item.id,
+    });
+    if (!current.items.some((candidate) => candidate.id === item.id)) return;
+    if (response?.ok) {
+      const qualities = Array.isArray(response.qualities) ? response.qualities : [];
+      const cap = Number(current.settings?.maxHeight) || 0;
+      const preferred =
+        (cap && qualities.find((quality) => Number(quality.height) <= cap)) ||
+        qualities[0];
+      qualityState.set(item.id, {
+        status: 'ready',
+        qualities,
+        selected: Number(preferred?.qualityId) || 0,
+        error: '',
+      });
+    } else {
+      qualityState.set(item.id, {
+        status: 'error',
+        qualities: [],
+        selected: 0,
+        error: response?.error || 'Could not read Bilibili qualities.',
+      });
+    }
+  } catch {
+    qualityState.set(item.id, {
+      status: 'error',
+      qualities: [],
+      selected: 0,
+      error: 'Could not read Bilibili qualities.',
+    });
+  }
+  if (current.items.some((candidate) => candidate.id === item.id)) renderItems();
+}
+
+function buildHlsQualityRow(item) {
+  const state = hlsQualityState.get(item.id);
+  if (!state) {
+    hlsQualityState.set(item.id, {
+      status: 'loading',
+      qualities: [],
+      selected: '',
+      error: '',
+    });
+    queueMicrotask(() => void loadHlsQualities(item));
+    return null;
+  }
+  if (state.status !== 'ready' || !state.qualities.length) return null;
+
+  const row = document.createElement('div');
+  row.className = 'quality-row';
+
+  const label = document.createElement('label');
+  label.className = 'quality-label';
+  label.textContent = 'Quality';
+  label.htmlFor = `hls-quality-${item.id}`;
+
+  const select = document.createElement('select');
+  select.className = 'quality-select';
+  select.id = `hls-quality-${item.id}`;
+  select.dataset.hlsItemId = item.id;
+  select.setAttribute('aria-label', 'Actual HLS video quality');
+
+  for (const quality of state.qualities) {
+    select.appendChild(new Option(quality.label, String(quality.key)));
+  }
+  const selected = state.qualities.some((quality) => quality.key === state.selected)
+    ? state.selected
+    : state.qualities[0].key;
+  state.selected = selected;
+  select.value = String(selected);
+  select.title = state.qualities.map((quality) => quality.label).join('\n');
+
+  row.append(label, select);
+  return row;
+}
+
+async function loadHlsQualities(item) {
+  const state = hlsQualityState.get(item.id);
+  if (!state || state.status !== 'loading') return;
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: MSG.HLS_QUALITIES,
+      tabId,
+      id: item.id,
+    });
+    if (!current.items.some((candidate) => candidate.id === item.id)) return;
+    if (response?.ok) {
+      const qualities = Array.isArray(response.qualities) ? response.qualities : [];
+      const cap = Number(current.settings?.maxHeight) || 0;
+      const preferred =
+        (cap && qualities.find((quality) => Number(quality.height) <= cap)) ||
+        qualities[0];
+      hlsQualityState.set(item.id, {
+        status: 'ready',
+        qualities,
+        selected: preferred?.key || '',
+        error: '',
+      });
+    } else {
+      hlsQualityState.set(item.id, {
+        status: 'error',
+        qualities: [],
+        selected: '',
+        error: response?.error || 'Could not read HLS qualities.',
+      });
+    }
+  } catch {
+    hlsQualityState.set(item.id, {
+      status: 'error',
+      qualities: [],
+      selected: '',
+      error: 'Could not read HLS qualities.',
+    });
+  }
+  if (current.items.some((candidate) => candidate.id === item.id)) renderItems();
+}
+
+function onQualityChange(event) {
+  const biliSelect = event.target.closest('select[data-item-id]');
+  if (biliSelect) {
+    const state = qualityState.get(biliSelect.dataset.itemId);
+    if (state?.status === 'ready') state.selected = Number(biliSelect.value) || 0;
+    return;
+  }
+  const hlsSelect = event.target.closest('select[data-hls-item-id]');
+  if (!hlsSelect) return;
+  const state = hlsQualityState.get(hlsSelect.dataset.hlsItemId);
+  if (state?.status === 'ready') state.selected = String(hlsSelect.value);
 }
 
 function itemDetails(item) {
   if (item.kind === 'hls') return item.size ? `playlist · ${formatBytes(item.size)}` : 'playlist';
   if (item.kind === 'dash') return 'DASH stream';
+  if (item.kind === 'bilibili') return 'Bilibili · DASH video + audio';
   return item.size ? formatBytes(item.size) : 'size unknown';
 }
 
 function kindLabel(kind) {
   if (kind === 'hls') return 'HLS';
   if (kind === 'dash') return 'DASH';
+  if (kind === 'bilibili') return 'Bilibili';
   if (kind === 'audio') return 'Audio';
   return 'Video';
 }
@@ -368,10 +588,22 @@ async function downloadItem(item, button) {
   const original = button.textContent;
   button.textContent = 'Starting…';
   try {
+    const quality = qualityState.get(item.id);
+    const qualityId =
+      item.kind === 'bilibili' && quality?.status === 'ready' && quality.qualities.length
+        ? Number(quality.selected) || 0
+        : 0;
+    const hlsQuality = hlsQualityState.get(item.id);
+    const variantKey =
+      item.kind === 'hls' && hlsQuality?.status === 'ready' && hlsQuality.qualities.length
+        ? String(hlsQuality.selected || '')
+        : '';
     const response = await chrome.runtime.sendMessage({
       type: MSG.DOWNLOAD,
       tabId,
       id: item.id,
+      qualityId,
+      variantKey,
     });
     if (!response?.ok) {
       showToast(response?.error || 'Download failed.', true);

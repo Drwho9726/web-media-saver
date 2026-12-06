@@ -416,7 +416,7 @@ try {
     entry.filename.replaceAll('\\', '/').endsWith('Web Media Saver/Web Media Saver Test.mp4'),
   );
   const hlsEntry = downloads.find((entry) =>
-    entry.filename.replaceAll('\\', '/').endsWith('Web Media Saver/Web Media Saver Test-720p.ts'),
+    entry.filename.replaceAll('\\', '/').endsWith('Web Media Saver/Web Media Saver Test-1280x720.ts'),
   );
   assert.ok(directEntry, `direct filename mismatch: ${downloads.map((entry) => entry.filename)}`);
   assert.ok(hlsEntry, `HLS filename mismatch: ${downloads.map((entry) => entry.filename)}`);
@@ -429,7 +429,7 @@ try {
 
   if (dashReady) {
     const dashEntry = downloads.find((entry) =>
-      entry.filename.includes('Web Media Saver Test-240p.mp4'),
+      entry.filename.includes('Web Media Saver Test-320x240.mp4'),
     );
     assert.ok(dashEntry, `DASH filename mismatch: ${downloads.map((entry) => entry.filename)}`);
     assert.equal(dashEntry.state, 'complete');
@@ -516,10 +516,10 @@ async function waitForDownloads(session, attempts) {
       entry.filename.replaceAll('\\', '/').endsWith('Web Media Saver/Web Media Saver Test.mp4'),
     );
     const hls = entries.find((entry) =>
-      entry.filename.replaceAll('\\', '/').endsWith('Web Media Saver/Web Media Saver Test-720p.ts'),
+      entry.filename.replaceAll('\\', '/').endsWith('Web Media Saver/Web Media Saver Test-1280x720.ts'),
     );
     const dash = entries.find((entry) =>
-      entry.filename.includes('Web Media Saver Test-240p.mp4'),
+      entry.filename.includes('Web Media Saver Test-320x240.mp4'),
     );
     const complete =
       direct?.state === 'complete' &&

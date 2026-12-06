@@ -2,14 +2,16 @@
   "manifest_version": 3,
   "name": "Web Media Saver — HLS, DASH & media downloader",
   "short_name": "Web Media Saver",
-  "version": "1.0.0",
+  "version": "1.2.1",
   "minimum_chrome_version": "116",
   "description": "Detect HLS, DASH and direct video/audio requests on pages you visit and save them locally. No telemetry, no DRM bypass.",
   "permissions": [
-    "webRequest",
-    "storage",
+    "declarativeNetRequest",
     "downloads",
-    "offscreen"
+    "offscreen",
+    "scripting",
+    "storage",
+    "webRequest"
   ],
   "host_permissions": [
     "http://*/*",

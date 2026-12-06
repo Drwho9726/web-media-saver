@@ -22,6 +22,23 @@ import {
   normalizeSettings,
 } from './lib/shared.js';
 import {
+  buildBilibiliPlayurlUrl,
+  extractBilibiliKey,
+  isBilibiliPlayurl,
+  listBilibiliQualities,
+  parseBilibiliPlayurl,
+} from './lib/bilibili.js';
+import { buildBilibiliWbiPlayurlUrl, extractWbiKeys } from './lib/wbi.js';
+import {
+  isMasterPlaylist,
+  parseMasterPlaylist,
+  variantKey,
+} from './lib/hls.js';
+import {
+  findYouTubeHlsMaster,
+  youtubeManifestKind,
+} from './lib/youtube.js';
+import {
   contentRangeTotal,
   extensionForMime,
   extensionFromUrl,
@@ -39,6 +56,292 @@ const REQUEST_TYPES = ['media', 'xmlhttprequest', 'other', 'object', 'sub_frame'
 const URL_FILTERS = { urls: ['http://*/*', 'https://*/*'], types: REQUEST_TYPES };
 const ACTIVE_STATES = new Set(['starting', 'resolving', 'downloading', 'saving', 'waiting']);
 const TERMINAL_STATES = new Set(['done', 'error', 'canceled']);
+
+const BILIBILI_RULE_IDS = [9301, 9302];
+const BILIBILI_REFERER_HEADERS = [
+  { header: 'referer', operation: 'set', value: 'https://www.bilibili.com/' },
+];
+const BILIBILI_RULES = [
+  {
+    id: 9301,
+    priority: 1,
+    action: { type: 'modifyHeaders', requestHeaders: BILIBILI_REFERER_HEADERS },
+    condition: {
+      urlFilter: 'upgcxcode',
+      isUrlFilterCaseSensitive: false,
+      resourceTypes: ['xmlhttprequest', 'media', 'other'],
+    },
+  },
+  {
+    id: 9302,
+    priority: 1,
+    action: { type: 'modifyHeaders', requestHeaders: BILIBILI_REFERER_HEADERS },
+    condition: {
+      urlFilter: 'bilivideo',
+      isUrlFilterCaseSensitive: false,
+      resourceTypes: ['xmlhttprequest', 'media', 'other'],
+    },
+  },
+];
+
+async function ensureBilibiliRule() {
+  if (!chrome.declarativeNetRequest?.updateSessionRules) {
+    throw new Error('Bilibili downloads require the declarativeNetRequest permission.');
+  }
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: BILIBILI_RULE_IDS,
+    addRules: BILIBILI_RULES,
+  });
+}
+
+async function removeBilibiliRule() {
+  if (!chrome.declarativeNetRequest?.updateSessionRules) return;
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: BILIBILI_RULE_IDS,
+  });
+}
+
+function hasActiveBilibiliJob() {
+  return [...jobs.values()].some(
+    (job) => job.kind === 'bilibili' && ACTIVE_STATES.has(job.state),
+  );
+}
+
+function isBilibiliMediaUrl(value) {
+  try {
+    const url = new URL(value);
+    return (
+      /(^|\.)bilivideo\.com$/i.test(url.hostname) ||
+      url.pathname.includes('/upgcxcode/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+const BILIBILI_PAGE_FETCH_PATHS = new Set([
+  '/x/web-interface/nav',
+  '/x/player/playurl',
+  '/x/player/wbi/playurl',
+  '/pgc/player/web/playurl',
+]);
+
+/**
+ * Execute a one-off fetch in the Bilibili tab's MAIN world. This uses the page's
+ * own origin/cookies (including the user's Bilibili login session) without
+ * reading or exporting cookie values, and without permanently injecting a
+ * content script. The URL is tightly restricted to Bilibili's API.
+ */
+async function pageFetchBilibili(tabId, url) {
+  if (!Number.isInteger(tabId) || tabId < 0) {
+    return { ok: false, error: 'Invalid Bilibili tab.' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { ok: false, error: 'Invalid Bilibili API URL.' };
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'api.bilibili.com') {
+    return { ok: false, error: 'Bilibili page fetch only allows api.bilibili.com.' };
+  }
+  if (!BILIBILI_PAGE_FETCH_PATHS.has(parsed.pathname)) {
+    return { ok: false, error: 'Unsupported Bilibili API path.' };
+  }
+
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: async (fetchUrl) => {
+        try {
+          const response = await fetch(fetchUrl, {
+            credentials: 'include',
+            cache: 'no-store',
+          });
+          return {
+            ok: response.ok,
+            status: response.status,
+            text: await response.text(),
+          };
+        } catch (error) {
+          return { ok: false, error: String(error) };
+        }
+      },
+      args: [url],
+    });
+    return results?.[0]?.result || { ok: false, error: 'No result from the Bilibili page.' };
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+}
+
+async function syncBilibiliRules() {
+  try {
+    if (hasActiveBilibiliJob()) await ensureBilibiliRule();
+    else await removeBilibiliRule();
+  } catch (error) {
+    console.warn('[Web Media Saver] Bilibili rule sync failed:', error?.message || error);
+  }
+}
+
+const biliQualityCache = new Map();
+const BILI_QUALITY_CACHE_MS = 120_000;
+
+async function fetchBilibiliJsonForTab(tabId, url) {
+  const page = await pageFetchBilibili(tabId, url);
+  if (page?.ok && typeof page.text === 'string') {
+    try {
+      return JSON.parse(page.text);
+    } catch {
+      // Fall back to the extension fetch below.
+    }
+  }
+  const response = await fetch(url, {
+    credentials: 'include',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) throw new Error(`Bilibili API returned HTTP ${response.status}.`);
+  return JSON.parse(await response.text());
+}
+
+/**
+ * Read the actual playurl tracks for the current tab. Options are built only
+ * from `dash.video`, so the popup never offers a quality that the account did
+ * not receive.
+ */
+async function readBilibiliQualities(tabId, sourceUrl) {
+  let wbiUrl = null;
+  try {
+    const navUrl = new URL('/x/web-interface/nav', new URL(sourceUrl).origin).href;
+    const nav = await fetchBilibiliJsonForTab(tabId, navUrl);
+    const keys = extractWbiKeys(nav);
+    if (keys) {
+      wbiUrl = buildBilibiliWbiPlayurlUrl(sourceUrl, keys.imgKey, keys.subKey);
+    }
+  } catch {
+    // Legacy/captured requests still work without WBI.
+  }
+
+  const candidates = [
+    ...new Set([wbiUrl, buildBilibiliPlayurlUrl(sourceUrl), sourceUrl].filter(Boolean)),
+  ];
+  let best = null;
+  let lastError = null;
+  for (const candidate of candidates) {
+    try {
+      const payload = await fetchBilibiliJsonForTab(tabId, candidate);
+      const parsed = parseBilibiliPlayurl(payload, candidate);
+      const qualities = listBilibiliQualities(parsed);
+      const score = qualities.length
+        ? Math.max(...qualities.map((quality) => quality.height || 0)) * 1_000_000_000 +
+          Math.max(...qualities.map((quality) => quality.bandwidth || 0))
+        : 0;
+      if (!best || score > best.score) best = { qualities, score };
+      if (qualities.length && qualities[0]?.height >= 2160) break;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (!best) throw lastError || new Error('Could not read Bilibili qualities.');
+  return best.qualities;
+}
+
+async function getBilibiliQualities(tabId, itemId) {
+  const item = mediaByTab.get(tabId)?.items.get(itemId);
+  if (!item || item.kind !== 'bilibili') {
+    throw new Error('This is not a Bilibili item.');
+  }
+  const key = `${tabId}:${item.id}`;
+  const cached = biliQualityCache.get(key);
+  if (
+    cached &&
+    cached.url === item.url &&
+    Date.now() - cached.at < BILI_QUALITY_CACHE_MS
+  ) {
+    return cached.qualities;
+  }
+  const qualities = await readBilibiliQualities(tabId, item.url);
+  biliQualityCache.set(key, { at: Date.now(), url: item.url, qualities });
+  return qualities;
+}
+
+const hlsQualityCache = new Map();
+const HLS_QUALITY_CACHE_MS = 120_000;
+
+function hlsCodecLabel(codecs) {
+  const value = String(codecs || '').toLowerCase();
+  if (/avc|h264/.test(value)) return 'H.264';
+  if (/hvc|hev|h265/.test(value)) return 'H.265';
+  if (/av01/.test(value)) return 'AV1';
+  if (/vp0?9/.test(value)) return 'VP9';
+  if (/vp8/.test(value)) return 'VP8';
+  return value.split('.')[0].toUpperCase() || '';
+}
+
+function hlsQualityLabel(variant) {
+  const dims =
+    variant.width && variant.height
+      ? `${variant.width}×${variant.height}`
+      : variant.height
+        ? `${variant.height}P`
+        : '';
+  const bitrate =
+    (Number(variant.bandwidth) || Number(variant.averageBandwidth) || 0) >= 1_000_000
+      ? `${(
+          (Number(variant.bandwidth) || Number(variant.averageBandwidth) || 0) / 1_000_000
+        ).toFixed(2)} Mbps`
+      : `${Math.round(
+          (Number(variant.bandwidth) || Number(variant.averageBandwidth) || 0) / 1000,
+        )} kbps`;
+  return [dims, bitrate, hlsCodecLabel(variant.codecs)].filter(Boolean).join(' · ');
+}
+
+async function getHlsQualities(tabId, itemId) {
+  const item = mediaByTab.get(tabId)?.items.get(itemId);
+  if (!item || item.kind !== 'hls') throw new Error('This is not an HLS item.');
+  const urls = [...mediaByTab.get(tabId).items.values()].map((candidate) => candidate.url);
+  const masterUrl = findYouTubeHlsMaster(urls, item.url) || item.url;
+  const key = `${tabId}:${item.id}`;
+  const cached = hlsQualityCache.get(key);
+  if (cached && cached.url === masterUrl && Date.now() - cached.at < HLS_QUALITY_CACHE_MS) {
+    return cached.qualities;
+  }
+
+  const response = await fetch(masterUrl, {
+    credentials: 'include',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) {
+    throw new Error(`Could not read HLS playlists (HTTP ${response.status}).`);
+  }
+  const text = await response.text();
+  if (!isMasterPlaylist(text)) {
+    hlsQualityCache.set(key, { at: Date.now(), url: masterUrl, qualities: [] });
+    return [];
+  }
+  const { variants } = parseMasterPlaylist(text, response.url || masterUrl);
+  const qualities = variants
+    .filter((variant) => variant.url)
+    .map((variant) => ({
+      key: variantKey(variant),
+      width: Number(variant.width) || 0,
+      height: Number(variant.height) || 0,
+      bandwidth: Number(variant.bandwidth) || Number(variant.averageBandwidth) || 0,
+      codecs: variant.codecs || '',
+      label: hlsQualityLabel(variant),
+    }))
+    .sort(
+      (a, b) =>
+        b.height - a.height ||
+        b.bandwidth - a.bandwidth ||
+        String(a.codecs).localeCompare(String(b.codecs)),
+    );
+  hlsQualityCache.set(key, { at: Date.now(), url: masterUrl, qualities });
+  return qualities;
+}
 
 /** @type {Map<number, {pageUrl:string,pageTitle:string,updated:number,items:Map<string,object>}>} */
 const mediaByTab = new Map();
@@ -208,6 +511,18 @@ async function considerRequest(details, headers) {
     if (!isHttpUrl(details.url)) return;
 
     const url = normalizeUrl(details.url);
+
+    if (isBilibiliPlayurl(url)) {
+      if (!details.method || details.method === 'GET') {
+        await recordBilibili(details, url);
+      }
+      return;
+    }
+    // Bilibili's DASH video/audio tracks are separate. The playurl item above
+    // is the complete, muxed download; don't offer raw video-only .m4s items.
+    if (isBilibiliMediaUrl(url)) return;
+
+    const manifestKind = youtubeManifestKind(url);
     const headerMap = headersToMap(headers);
     const rawContentType = headerMap.get('content-type') || '';
     const mime = rawContentType.split(';')[0].trim().toLowerCase() || '';
@@ -225,7 +540,7 @@ async function considerRequest(details, headers) {
       return;
     }
 
-    const kind = guessKindFromMime(mime) || guessKindFromUrl(url);
+    const kind = manifestKind || guessKindFromMime(mime) || guessKindFromUrl(url);
     if (!kind) return;
 
     const rangeTotal = headerMap.get('content-range')
@@ -307,6 +622,50 @@ function applyTabMetadata(tab, meta) {
     }
   }
   if (meta.url && !tab.pageUrl) tab.pageUrl = meta.url;
+}
+
+async function recordBilibili(details, url) {
+  const now = Date.now();
+  const tab = getTabState(details.tabId);
+  const meta = await getTabMeta(details.tabId, details.documentUrl);
+  const keyInfo = extractBilibiliKey(url);
+  const id = mediaId(`bili:${keyInfo.key}`);
+  const existing = tab.items.get(id);
+
+  if (existing) {
+    existing.url = url;
+    existing.lastSeen = now;
+    existing.pageTitle = existing.pageTitle || meta.title || '';
+    tab.updated = now;
+    applyTabMetadata(tab, meta);
+    schedulePersist();
+    notifyMedia(details.tabId);
+    return;
+  }
+
+  if (tab.items.size >= MAX_ITEMS_PER_TAB) evictOldestItem(tab);
+  const item = {
+    id,
+    url,
+    kind: 'bilibili',
+    mime: 'application/json',
+    size: 0,
+    pageUrl: meta.url || details.documentUrl || '',
+    pageTitle: meta.title || '',
+    serverFilename: '',
+    bvid: keyInfo.bvid,
+    cid: keyInfo.cid,
+    epId: keyInfo.epId,
+    part: keyInfo.part,
+    firstSeen: now,
+    lastSeen: now,
+  };
+  tab.items.set(id, item);
+  tab.updated = now;
+  applyTabMetadata(tab, meta);
+  void persistMedia();
+  updateBadge(details.tabId);
+  notifyMedia(details.tabId);
 }
 
 function removeCandidate(tabId, url) {
@@ -461,7 +820,7 @@ async function sendToOffscreen(message) {
 async function maybeCloseOffscreen() {
   const busy = [...jobs.values()].some(
     (job) =>
-      (job.kind === 'hls' || job.kind === 'dash') &&
+      (job.kind === 'hls' || job.kind === 'dash' || job.kind === 'bilibili') &&
       (ACTIVE_STATES.has(job.state) || job.state === 'saving'),
   );
   if (busy) return;
@@ -473,10 +832,61 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function startDownload(tabId, itemId) {
+/**
+ * YouTube serves video and audio as separate tracks. If the page's audio
+ * request was detected while the user picks the video/HLS/DASH item, pass that
+ * audio URL to the offscreen muxer so the result is not silent.
+ */
+function findCompanionAudio(tab, item) {
+  if (item.kind !== 'hls' && item.kind !== 'dash') return null;
+  let page;
+  try {
+    page = new URL(item.pageUrl || '');
+  } catch {
+    return null;
+  }
+  if (!/(^|\.)youtube\.com$/i.test(page.hostname)) return null;
+  const candidates = [...tab.items.values()].filter((other) => {
+    if (other.kind !== 'audio' || other.url === item.url) return false;
+    try {
+      return /(^|\.)googlevideo\.com$/i.test(new URL(other.url).hostname);
+    } catch {
+      return false;
+    }
+  });
+  candidates.sort(
+    (a, b) => (Number(b.size) || 0) - (Number(a.size) || 0) || b.lastSeen - a.lastSeen,
+  );
+  const audio = candidates[0];
+  return audio
+    ? {
+        url: audio.url,
+        mime: audio.mime || '',
+        size: audio.size || 0,
+        serverFilename: audio.serverFilename || '',
+      }
+    : null;
+}
+
+async function startDownload(
+  tabId,
+  itemId,
+  qualityId = 0,
+  preferredVariantKey = '',
+) {
   const tab = mediaByTab.get(tabId);
   const item = tab?.items.get(itemId);
   if (!item) throw new Error('This media item is no longer in the list. Reload the page.');
+  const preferredQuality = Number(qualityId);
+  if (preferredQuality && !Number.isInteger(preferredQuality)) {
+    throw new Error('Invalid quality selection.');
+  }
+  if (
+    preferredVariantKey &&
+    (typeof preferredVariantKey !== 'string' || preferredVariantKey.length > 500)
+  ) {
+    throw new Error('Invalid HLS quality selection.');
+  }
 
   const activeForTab = [...jobs.values()].filter(
     (job) => job.tabId === tabId && ACTIVE_STATES.has(job.state),
@@ -485,6 +895,14 @@ async function startDownload(tabId, itemId) {
     throw new Error('Too many active downloads for this tab. Wait for one to finish.');
   }
 
+  const companionAudio = findCompanionAudio(tab, item);
+  const effectiveUrl =
+    item.kind === 'hls'
+      ? findYouTubeHlsMaster(
+          [...tab.items.values()].map((candidate) => candidate.url),
+          item.url,
+        ) || item.url
+      : item.url;
   const job = {
     id: crypto.randomUUID(),
     itemId: item.id,
@@ -496,7 +914,7 @@ async function startDownload(tabId, itemId) {
         serverFilename: item.serverFilename,
         url: item.url,
       }) || 'media',
-    url: item.url,
+    url: effectiveUrl,
     state: 'starting',
     phase: 'Starting',
     done: 0,
@@ -504,6 +922,8 @@ async function startDownload(tabId, itemId) {
     bytes: 0,
     percent: 0,
     error: '',
+    cancelRequested: false,
+    variantKey: preferredVariantKey,
     createdAt: Date.now(),
   };
   jobs.set(job.id, job);
@@ -512,7 +932,8 @@ async function startDownload(tabId, itemId) {
   broadcastJob(job);
 
   try {
-    if (item.kind === 'hls' || item.kind === 'dash') {
+    if (item.kind === 'hls' || item.kind === 'dash' || item.kind === 'bilibili') {
+      if (item.kind === 'bilibili') await ensureBilibiliRule();
       await sendToOffscreen({
         type: MSG.START,
         epoch,
@@ -520,24 +941,49 @@ async function startDownload(tabId, itemId) {
         item: {
           id: item.id,
           kind: item.kind,
-          url: item.url,
+          url: effectiveUrl,
           pageTitle: item.pageTitle,
           serverFilename: item.serverFilename,
           mime: item.mime,
+          pageUrl: item.pageUrl,
+          companionAudio,
         },
         settings: { maxHeight: settings.maxHeight },
+        qualityId: preferredQuality,
+        variantKey: preferredVariantKey,
       });
+      if (job.cancelRequested) {
+        if (await offscreenExists()) {
+          await sendToOffscreen({ type: MSG.CANCEL, jobId: job.id }).catch(() => {});
+        }
+        return { ok: true, job: publicJob(job) };
+      }
       job.state = 'resolving';
-      job.phase = item.kind === 'dash' ? 'Reading DASH manifest' : 'Reading playlist';
+      job.phase =
+        item.kind === 'dash'
+          ? 'Reading DASH manifest'
+          : item.kind === 'bilibili'
+            ? 'Reading Bilibili playurl'
+            : 'Reading playlist';
       broadcastJob(job);
     } else {
       await startDirectDownload(job, item);
     }
   } catch (error) {
+    if (job.cancelRequested) {
+      job.state = 'canceled';
+      job.phase = 'Canceled';
+      job.error = '';
+      broadcastJob(job);
+      updateBadge(tabId);
+      void syncBilibiliRules();
+      return { ok: true, job: publicJob(job) };
+    }
     job.state = 'error';
     job.error = humanError(error);
     broadcastJob(job);
     updateBadge(tabId);
+    void syncBilibiliRules();
     return { ok: false, error: job.error };
   }
 
@@ -554,6 +1000,7 @@ async function startDirectDownload(job, item) {
   });
   const filename = `${base}${extension}`;
   job.filename = filename;
+  if (job.cancelRequested) throw new Error('Download canceled.');
   job.state = 'saving';
   job.phase = 'Starting browser download';
   broadcastJob(job);
@@ -565,6 +1012,11 @@ async function startDirectDownload(job, item) {
     saveAs: settings.saveAs,
   });
 
+  if (job.cancelRequested) {
+    await chrome.downloads.cancel(downloadId).catch(() => {});
+    await chrome.downloads.erase({ id: downloadId }).catch(() => {});
+    return;
+  }
   job.downloadId = downloadId;
   job.phase = 'Browser download in progress';
   directDownloads.set(downloadId, job.id);
@@ -578,6 +1030,11 @@ function isExtensionBlobUrl(value) {
   );
 }
 
+async function revokeOffscreenBlob(blobUrl) {
+  if (!(await offscreenExists())) return;
+  await sendToOffscreen({ type: MSG.REVOKE, blobUrl }).catch(() => {});
+}
+
 function getOrCreateJob(message) {
   let job = jobs.get(message.jobId);
   if (job) return job;
@@ -587,7 +1044,7 @@ function getOrCreateJob(message) {
     id: message.jobId,
     itemId: typeof message.itemId === 'string' ? message.itemId : '',
     tabId: message.tabId,
-    kind: message.kind === 'dash' ? 'dash' : 'hls',
+    kind: message.kind === 'dash' || message.kind === 'bilibili' ? message.kind : 'hls',
     name: typeof message.name === 'string' ? message.name : 'media',
     state: 'resolving',
     phase: '',
@@ -596,6 +1053,7 @@ function getOrCreateJob(message) {
     bytes: 0,
     percent: 0,
     error: '',
+    cancelRequested: false,
     createdAt: Date.now(),
   };
   jobs.set(job.id, job);
@@ -605,7 +1063,7 @@ function getOrCreateJob(message) {
 
 function handleProgress(message) {
   const job = getOrCreateJob(message);
-  if (!job || TERMINAL_STATES.has(job.state)) return;
+  if (!job || job.cancelRequested || TERMINAL_STATES.has(job.state)) return;
   if (typeof message.name === 'string' && message.name) job.name = message.name;
   job.state = typeof message.state === 'string' ? message.state : job.state;
   job.phase = typeof message.phase === 'string' ? message.phase : job.phase;
@@ -623,6 +1081,10 @@ async function handleComplete(message) {
   }
   const job = getOrCreateJob(message);
   if (!job) throw new Error('Unknown download job.');
+  if (job.cancelRequested || job.state === 'canceled') {
+    void revokeOffscreenBlob(message.blobUrl);
+    return { ok: true };
+  }
   // Idempotent: the offscreen document retries this message if the worker
   // was suspended mid-call.
   if (job.saveAttempted || job.downloadId || job.state === 'done') {
@@ -640,21 +1102,41 @@ async function handleComplete(message) {
 
   const path = joinDownloadPath(settings.folder, filename);
   try {
+    if (job.cancelRequested) {
+      void revokeOffscreenBlob(message.blobUrl);
+      return { ok: true };
+    }
     const downloadId = await chrome.downloads.download({
       url: message.blobUrl,
       filename: path,
       conflictAction: 'uniquify',
       saveAs: settings.saveAs,
     });
+    if (job.cancelRequested) {
+      // The user canceled while chrome.downloads was creating the entry. Stop
+      // it and remove the entry so a canceled job cannot still leave a file.
+      await chrome.downloads.cancel(downloadId).catch(() => {});
+      await chrome.downloads.erase({ id: downloadId }).catch(() => {});
+      void revokeOffscreenBlob(message.blobUrl);
+      return { ok: true };
+    }
     job.downloadId = downloadId;
     job.phase = 'Writing file';
     blobDownloads.set(downloadId, { jobId: job.id, blobUrl: message.blobUrl });
     broadcastJob(job);
     updateBadge(job.tabId);
   } catch (error) {
+    if (job.cancelRequested) {
+      void revokeOffscreenBlob(message.blobUrl);
+      return { ok: true };
+    }
     // chrome.downloads may reject blob URLs on some platforms. Fall back to
     // an anchor click inside the offscreen document.
     try {
+      if (job.cancelRequested) {
+        void revokeOffscreenBlob(message.blobUrl);
+        return { ok: true };
+      }
       await sendToOffscreen({
         type: MSG.ANCHOR_DOWNLOAD,
         blobUrl: message.blobUrl,
@@ -675,16 +1157,18 @@ async function handleComplete(message) {
       }).catch(() => {});
     }
   }
+  void syncBilibiliRules();
 }
 
 function handleOffscreenError(message) {
   const job = getOrCreateJob(message);
-  if (!job) return;
+  if (!job || job.cancelRequested) return;
   job.state = message.canceled ? 'canceled' : 'error';
   job.phase = message.canceled ? 'Canceled' : 'Failed';
   job.error = typeof message.error === 'string' ? message.error : 'Download failed.';
   broadcastJob(job);
   updateBadge(job.tabId);
+  void syncBilibiliRules();
 }
 
 function handleJobSnapshot(message) {
@@ -715,30 +1199,52 @@ function handleJobSnapshot(message) {
 async function cancelJob(jobId) {
   const job = jobs.get(jobId);
   if (!job) return { ok: false, error: 'Unknown download.' };
-  if (job.downloadId) await chrome.downloads.cancel(job.downloadId).catch(() => {});
-  if ((job.kind === 'hls' || job.kind === 'dash') && (await offscreenExists())) {
-    await sendToOffscreen({ type: MSG.CANCEL, jobId }).catch(() => {});
-  }
+  if (job.state === 'done' || job.state === 'canceled') return { ok: true };
+
+  // Flip the flag before any await. A completion message or a pending
+  // chrome.downloads.download() call may be in flight; it checks this flag
+  // before and after creating the download.
+  job.cancelRequested = true;
   job.state = 'canceled';
   job.phase = 'Canceled';
+  job.error = '';
   broadcastJob(job);
   updateBadge(job.tabId);
+
+  if (job.downloadId) {
+    await chrome.downloads.cancel(job.downloadId).catch(() => {});
+  }
+  if (
+    (job.kind === 'hls' || job.kind === 'dash' || job.kind === 'bilibili') &&
+    (await offscreenExists())
+  ) {
+    await sendToOffscreen({ type: MSG.CANCEL, jobId }).catch(() => {});
+  }
+  void maybeCloseOffscreen().catch(() => {});
+  void syncBilibiliRules();
   return { ok: true };
 }
 
 async function cancelAllJobs() {
   for (const job of jobs.values()) {
-    if (job.downloadId) await chrome.downloads.cancel(job.downloadId).catch(() => {});
-    if (ACTIVE_STATES.has(job.state)) {
-      job.state = 'canceled';
-      job.phase = 'Canceled';
-      broadcastJob(job);
-      updateBadge(job.tabId);
-    }
+    if (job.state === 'done' || job.state === 'canceled') continue;
+    job.cancelRequested = true;
+    job.state = 'canceled';
+    job.phase = 'Canceled';
+    job.error = '';
+    broadcastJob(job);
+    updateBadge(job.tabId);
   }
   if (await offscreenExists()) {
     await sendToOffscreen({ type: MSG.CANCEL_ALL }).catch(() => {});
   }
+  for (const job of jobs.values()) {
+    if (job.downloadId) {
+      await chrome.downloads.cancel(job.downloadId).catch(() => {});
+    }
+  }
+  void maybeCloseOffscreen().catch(() => {});
+  void syncBilibiliRules();
 }
 
 async function clearAllData() {
@@ -753,6 +1259,7 @@ async function clearAllData() {
   tabMeta.clear();
   await cancelAllJobs().catch(() => {});
   jobs.clear();
+  await removeBilibiliRule().catch(() => {});
   await chrome.storage.session.remove(STORAGE_KEYS.MEDIA).catch(() => {});
   await chrome.storage.local.remove(STORAGE_KEYS.SETTINGS).catch(() => {});
   settings = { ...DEFAULT_SETTINGS };
@@ -865,6 +1372,11 @@ async function handleMessage(message, sender) {
     case MSG.JOB_SNAPSHOT:
       if (fromOffscreen) handleJobSnapshot(message);
       return { ok: true };
+    case MSG.BILI_PAGE_FETCH:
+      if (fromOffscreen) {
+        return await pageFetchBilibili(message.tabId, message.url);
+      }
+      return { ok: false, error: 'Bilibili page fetch is only available to the downloader.' };
     case MSG.GET_STATE: {
       if (!Number.isInteger(message.tabId) || message.tabId < 0) {
         return { ok: false, error: 'Invalid tab.' };
@@ -875,7 +1387,36 @@ async function handleMessage(message, sender) {
       if (!Number.isInteger(message.tabId) || message.tabId < 0 || typeof message.id !== 'string') {
         return { ok: false, error: 'Invalid download request.' };
       }
-      return await startDownload(message.tabId, message.id);
+      return await startDownload(
+        message.tabId,
+        message.id,
+        message.qualityId,
+        message.variantKey,
+      );
+    case MSG.BILI_QUALITIES:
+      if (!Number.isInteger(message.tabId) || message.tabId < 0 || typeof message.id !== 'string') {
+        return { ok: false, error: 'Invalid quality request.' };
+      }
+      try {
+        return {
+          ok: true,
+          qualities: await getBilibiliQualities(message.tabId, message.id),
+        };
+      } catch (error) {
+        return { ok: false, error: humanError(error) };
+      }
+    case MSG.HLS_QUALITIES:
+      if (!Number.isInteger(message.tabId) || message.tabId < 0 || typeof message.id !== 'string') {
+        return { ok: false, error: 'Invalid quality request.' };
+      }
+      try {
+        return {
+          ok: true,
+          qualities: await getHlsQualities(message.tabId, message.id),
+        };
+      } catch (error) {
+        return { ok: false, error: humanError(error) };
+      }
     case MSG.CANCEL:
       if (typeof message.jobId !== 'string') return { ok: false, error: 'Invalid job.' };
       return await cancelJob(message.jobId);
@@ -995,6 +1536,23 @@ chrome.downloads.onChanged.addListener((delta) => {
 
   const job = jobs.get(directJobId || blobInfo?.jobId);
   if (!job) return;
+  if (job.cancelRequested || job.state === 'canceled') {
+    job.state = 'canceled';
+    job.phase = 'Canceled';
+    job.error = '';
+    if (state === 'complete') {
+      // Cancellation won the race with the final download event. Remove the
+      // file created by this canceled job instead of reporting success.
+      void chrome.downloads
+        .removeFile(delta.id)
+        .catch(() => {})
+        .then(() => chrome.downloads.erase({ id: delta.id }))
+        .catch(() => {});
+    }
+    broadcastJob(job);
+    updateBadge(job.tabId);
+    return;
+  }
   if (state === 'complete') {
     job.state = 'done';
     job.phase = 'Saved';
@@ -1009,6 +1567,7 @@ chrome.downloads.onChanged.addListener((delta) => {
   }
   broadcastJob(job);
   updateBadge(job.tabId);
+  void syncBilibiliRules();
 });
 
 chrome.runtime.onInstalled.addListener(() => {

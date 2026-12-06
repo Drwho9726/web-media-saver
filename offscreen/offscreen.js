@@ -13,10 +13,18 @@ import {
   parseIvHex,
   parseMasterPlaylist,
   parseMediaPlaylist,
+  pickAudioRendition,
   pickVariant,
   sequenceToIv,
+  variantKey,
 } from '../lib/hls.js';
 import { parseMpd, selectDashTracks } from '../lib/dash.js';
+import {
+  buildBilibiliPlayurlUrl,
+  parseBilibiliPlayurl,
+  selectBilibiliTracks,
+} from '../lib/bilibili.js';
+import { buildBilibiliWbiPlayurlUrl, extractWbiKeys } from '../lib/wbi.js';
 import { MSG, TARGET } from '../lib/shared.js';
 import { isHttpUrl, sanitizeFilename, suggestBaseName } from '../lib/util.js';
 import {
@@ -27,6 +35,7 @@ import {
   Input,
   Mp4OutputFormat,
   Output,
+  WebMOutputFormat,
 } from '../vendor/mediabunny.min.mjs';
 
 const MAX_ACTIVE_JOBS = 2;
@@ -65,18 +74,32 @@ async function startJob(message) {
     epoch: typeof message.epoch === 'string' ? message.epoch : '',
     itemId: typeof item.id === 'string' ? item.id : '',
     tabId,
-    kind: item.kind === 'dash' ? 'dash' : 'hls',
+    kind: item.kind === 'dash' || item.kind === 'bilibili' ? item.kind : 'hls',
     url: item.url,
     pageTitle: typeof item.pageTitle === 'string' ? item.pageTitle : '',
     serverFilename: typeof item.serverFilename === 'string' ? item.serverFilename : '',
     name: typeof item.pageTitle === 'string' && item.pageTitle ? item.pageTitle : 'media',
     state: 'resolving',
-    phase: item.kind === 'dash' ? 'Reading DASH manifest' : 'Reading playlist',
+    phase:
+      item.kind === 'dash'
+        ? 'Reading DASH manifest'
+        : item.kind === 'bilibili'
+          ? 'Reading Bilibili playurl'
+          : 'Reading playlist',
     done: 0,
     total: 0,
     bytes: 0,
     percent: 0,
     blobUrl: '',
+    qualityId: Number(message.qualityId) || 0,
+    variantKey: typeof message.variantKey === 'string' ? message.variantKey : '',
+    pageUrl: typeof item.pageUrl === 'string' ? item.pageUrl : '',
+    companionAudio:
+      item.companionAudio &&
+      typeof item.companionAudio.url === 'string' &&
+      isHttpUrl(item.companionAudio.url)
+        ? item.companionAudio
+        : null,
     canceled: false,
     controller: new AbortController(),
     createdAt: Date.now(),
@@ -84,7 +107,8 @@ async function startJob(message) {
   };
   jobs.set(jobId, job);
 
-  const runner = job.kind === 'dash' ? runDashJob : runJob;
+  const runner =
+    job.kind === 'dash' ? runDashJob : job.kind === 'bilibili' ? runBilibiliJob : runJob;
   void runner(job, message.settings || {}).catch((error) => finishError(job, error));
 }
 
@@ -94,6 +118,7 @@ async function runJob(job, requestedSettings) {
   let playlistUrl = job.url;
   let text = '';
   let variant = null;
+  let master = null;
 
   for (let depth = 0; depth < 3; depth += 1) {
     const response = await fetchText(playlistUrl, job.controller.signal);
@@ -101,10 +126,23 @@ async function runJob(job, requestedSettings) {
     playlistUrl = response.url;
 
     if (!isMasterPlaylist(text)) break;
-    const { variants } = parseMasterPlaylist(text, playlistUrl);
-    if (!variants.length) throw new Error('The HLS master playlist contains no playable variants.');
+    master = parseMasterPlaylist(text, playlistUrl);
+    if (!master.variants.length) {
+      throw new Error('The HLS master playlist contains no playable variants.');
+    }
 
-    variant = pickVariant(variants, Number(requestedSettings.maxHeight) || 0);
+    if (job.variantKey) {
+      variant = master.variants.find(
+        (candidate) => variantKey(candidate) === job.variantKey,
+      );
+      if (!variant) {
+        throw new Error(
+          'The selected HLS quality is no longer available. Reopen the panel and pick an available variant.',
+        );
+      }
+    } else {
+      variant = pickVariant(master.variants, Number(requestedSettings.maxHeight) || 0);
+    }
     if (!variant) throw new Error('Could not select an HLS variant.');
     playlistUrl = variant.url;
     sendProgress(
@@ -133,31 +171,136 @@ async function runJob(job, requestedSettings) {
     sendProgress(job, 'resolving', 'Live playlist: saving a one-time snapshot', true, true);
   }
 
-  const extension = chooseOutputExtension(playlist);
-  const mime = mimeForExtension(extension);
+  // A master playlist can point at a separate audio rendition. Without this,
+  // fMP4 video-only HLS is saved silent (the YouTube failure mode).
+  let audioPlaylist = null;
+  let audioRendition = null;
+  if (master && variant) {
+    audioRendition = pickAudioRendition(master.media, variant.audioGroup);
+    if (audioRendition?.uri) {
+      const audioResponse = await fetchText(audioRendition.uri, job.controller.signal);
+      if (!isMediaPlaylist(audioResponse.text)) {
+        throw new Error('The HLS audio rendition is not a media playlist.');
+      }
+      audioPlaylist = parseMediaPlaylist(audioResponse.text, audioResponse.url);
+      if (!audioPlaylist.segments.length) {
+        throw new Error('The HLS audio rendition contains no segments.');
+      }
+      if (audioPlaylist.unsupportedEncryption.length) {
+        throw new Error(
+          `Unsupported HLS audio encryption: ${audioPlaylist.unsupportedEncryption.join(', ')}.`,
+        );
+      }
+      sendProgress(
+        job,
+        'resolving',
+        `Selected ${audioRendition.name || audioRendition.language || 'separate audio'}`,
+        true,
+        true,
+      );
+    }
+  }
+
+  const totalSegments =
+    playlist.segments.length +
+    (audioPlaylist?.segments.length || 0) +
+    (!audioPlaylist && job.companionAudio ? 1 : 0);
   const base = suggestBaseName({
     pageTitle: job.pageTitle,
     serverFilename: job.serverFilename,
     url: job.url,
   });
-  const quality = variant?.height ? `-${variant.height}p` : '';
-  const filename = `${sanitizeFilename(`${base}${quality}`, 'media', 100)}${extension}`;
-
-  job.name = filename;
-  job.total = playlist.segments.length;
+  const quality =
+    variant?.width && variant?.height
+      ? `-${variant.width}x${variant.height}`
+      : variant?.height
+        ? `-${variant.height}p`
+        : '';
+  job.name = sanitizeFilename(`${base}${quality}`, 'media', 100);
+  job.total = totalSegments;
+  job.done = 0;
+  job.bytes = 0;
   job.state = 'downloading';
   job.phase = `Downloading 0/${job.total} segments`;
   sendProgress(job, 'downloading', job.phase, false, true);
 
-  const chunks = [];
   const keyCache = new Map();
+  const videoBlob = await downloadHlsMedia(job, playlist, 'video', keyCache);
+  const audioBlob = audioPlaylist
+    ? await downloadHlsMedia(job, audioPlaylist, 'audio', keyCache)
+    : await fetchCompanionAudio(job);
+
+  throwIfAborted(job);
+  job.state = 'saving';
+  job.phase = 'Assembling file';
+  sendProgress(job, 'saving', 'Assembling file', true, true);
+
+  let result;
+  if (audioBlob) {
+    if (!playlist.hasMap) {
+      throw new Error(
+        'This HLS stream uses separate audio with MPEG-TS video; local muxing requires fMP4.',
+      );
+    }
+    const container = preferredContainer(
+      variant?.codecs,
+      playlist.hasMap ? 'mp4' : '',
+      audioBlob.type,
+      audioRendition?.channels,
+    );
+    result = await muxMedia(job, videoBlob, audioBlob, container);
+  } else {
+    const extension = chooseOutputExtension(playlist);
+    const needsWebm =
+      playlist.hasMap && /(?:vp0?[89]|av01)/i.test(String(variant?.codecs || ''));
+    if (needsWebm) {
+      result = await muxMedia(job, videoBlob, null, 'webm');
+    } else {
+      result = {
+        blob: videoBlob,
+        extension,
+        mime: mimeForExtension(extension),
+      };
+    }
+  }
+
+  const filename = `${job.name}${result.extension}`;
+  job.name = filename;
+  job.percent = 100;
+  const blobUrl = URL.createObjectURL(result.blob);
+  job.blobUrl = blobUrl;
+
+  await sendComplete({
+    type: MSG.COMPLETE,
+    epoch: job.epoch,
+    kind: job.kind,
+    jobId: job.id,
+    itemId: job.itemId,
+    tabId: job.tabId,
+    name: filename,
+    filename,
+    blobUrl,
+    size: result.blob.size,
+    mime: result.mime,
+    live: playlist.live,
+    variant: variant
+      ? {
+          width: variant.width,
+          height: variant.height,
+          bandwidth: variant.bandwidth,
+          codecs: variant.codecs,
+        }
+      : null,
+  });
+}
+
+async function downloadHlsMedia(job, playlist, role, keyCache) {
+  const chunks = [];
   let bytes = 0;
   let currentMapKey = null;
 
-  for (let index = 0; index < playlist.segments.length; index += 1) {
+  for (const segment of playlist.segments) {
     throwIfAborted(job);
-    const segment = playlist.segments[index];
-
     if (segment.map) {
       const mapIdentity = `${segment.map.url}|${
         segment.map.byterange
@@ -184,49 +327,59 @@ async function runJob(job, requestedSettings) {
     const data = await fetchResource(job, segment, keyCache);
     chunks.push(data);
     bytes += data.byteLength;
-
-    job.done = index + 1;
-    job.bytes = bytes;
-    job.percent = Math.floor(((index + 1) / playlist.segments.length) * 100);
+    job.done += 1;
+    job.bytes += data.byteLength;
+    job.percent = job.total ? Math.floor((job.done / job.total) * 100) : 0;
     sendProgress(
       job,
       'downloading',
-      `Downloading ${job.done}/${job.total} segments`,
+      `Downloading ${role} ${job.done}/${job.total}`,
       false,
       false,
     );
   }
 
   throwIfAborted(job);
-  job.state = 'saving';
-  job.phase = 'Assembling file';
-  sendProgress(job, 'saving', 'Assembling file', true, true);
-
-  let blob;
+  let type;
+  if (role === 'audio') {
+    type = playlist.hasMap
+      ? 'audio/mp4'
+      : playlist.segments.every((segment) => /\.aac$/i.test(segment.url))
+        ? 'audio/aac'
+        : 'audio/mp4';
+  } else {
+    type = mimeForExtension(chooseOutputExtension(playlist));
+  }
   try {
-    blob = new Blob(chunks, { type: mime });
+    return new Blob(chunks, { type });
   } catch {
     throw new Error('Could not assemble the file in memory. Try a shorter video.');
   }
-  chunks.length = 0;
-  const blobUrl = URL.createObjectURL(blob);
-  job.blobUrl = blobUrl;
-  job.percent = 100;
+}
 
-  await sendComplete({
-    type: MSG.COMPLETE,
-    epoch: job.epoch,
-    kind: job.kind,
-    jobId: job.id,
-    itemId: job.itemId,
-    tabId: job.tabId,
-    name: filename,
-    filename,
-    blobUrl,
-    size: blob.size,
-    mime,
-    live: playlist.live,
-    variant: variant ? { height: variant.height, bandwidth: variant.bandwidth } : null,
+async function fetchCompanionAudio(job) {
+  if (!job.companionAudio) return null;
+  const url = job.companionAudio.url;
+  throwIfAborted(job);
+  sendProgress(job, 'downloading', 'Downloading separate audio track', true, true);
+  const response = await fetchWithRetry(
+    url,
+    {
+      credentials: 'include',
+      cache: 'no-store',
+      signal: job.controller.signal,
+    },
+    2,
+  );
+  const data = await response.arrayBuffer();
+  throwIfAborted(job);
+  if (!data.byteLength) throw new Error('The separate audio track was empty.');
+  job.done += 1;
+  job.bytes += data.byteLength;
+  job.percent = job.total ? Math.floor((job.done / job.total) * 100) : 0;
+  sendProgress(job, 'downloading', 'Downloaded separate audio track', false, true);
+  return new Blob([data], {
+    type: job.companionAudio.mime || 'audio/webm',
   });
 }
 
@@ -245,11 +398,14 @@ async function runDashJob(job, requestedSettings) {
   if (selection.audio) tracks.push({ role: 'audio', representation: selection.audio });
   if (!tracks.length) throw new Error('The DASH manifest has no downloadable tracks.');
 
-  const totalSegments = tracks.reduce(
-    (sum, track) =>
-      sum + track.representation.segments.length + (track.representation.initialization ? 1 : 0),
-    0,
-  );
+  const totalSegments =
+    tracks.reduce(
+      (sum, track) =>
+        sum +
+        track.representation.segments.length +
+        (track.representation.initialization ? 1 : 0),
+      0,
+    ) + (!selection.audio && job.companionAudio ? 1 : 0);
   if (totalSegments > 40_000) throw new Error('DASH stream has too many segments.');
 
   job.total = totalSegments;
@@ -268,7 +424,11 @@ async function runDashJob(job, requestedSettings) {
   }
 
   const video = blobs.find((track) => track.role === 'video') || null;
-  const audio = blobs.find((track) => track.role === 'audio') || null;
+  let audio = blobs.find((track) => track.role === 'audio') || null;
+  if (!audio && job.companionAudio) {
+    const companion = await fetchCompanionAudio(job);
+    if (companion) audio = { role: 'audio', blob: companion, representation: {} };
+  }
   if (!video && !audio) throw new Error('No DASH media was downloaded.');
 
   let outputBlob;
@@ -276,14 +436,36 @@ async function runDashJob(job, requestedSettings) {
   let mime;
   if (video && audio) {
     sendProgress(job, 'saving', 'Muxing video + audio locally', true, true);
-    outputBlob = await muxDashTracks(job, video.blob, audio.blob);
-    extension = '.mp4';
-    mime = 'video/mp4';
+    const result = await muxMedia(
+      job,
+      video.blob,
+      audio.blob,
+      preferredContainer(
+        video.representation.codecs,
+        video.representation.mimeType,
+        audio.representation.codecs,
+        audio.representation.mimeType,
+      ),
+    );
+    outputBlob = result.blob;
+    extension = result.extension;
+    mime = result.mime;
   } else if (video) {
-    outputBlob = video.blob;
-    const isTs = /mp2t/i.test(video.representation.mimeType || '');
-    extension = isTs ? '.ts' : '.mp4';
-    mime = isTs ? 'video/mp2t' : 'video/mp4';
+    const modern =
+      /(?:vp0?[89]|av01)/i.test(
+        `${video.representation.codecs} ${video.representation.mimeType}`,
+      );
+    if (modern) {
+      const result = await muxMedia(job, video.blob, null, 'webm');
+      outputBlob = result.blob;
+      extension = result.extension;
+      mime = result.mime;
+    } else {
+      outputBlob = video.blob;
+      const isTs = /mp2t/i.test(video.representation.mimeType || '');
+      extension = isTs ? '.ts' : '.mp4';
+      mime = isTs ? 'video/mp2t' : 'video/mp4';
+    }
   } else {
     outputBlob = audio.blob;
     const isTs = /mp2t/i.test(audio.representation.mimeType || '');
@@ -292,8 +474,12 @@ async function runDashJob(job, requestedSettings) {
   }
 
   const base = suggestBaseName({ pageTitle: job.pageTitle, url: job.url });
-  const quality = selection.video?.height
-    ? `-${selection.video.height}p`
+  const quality = selection.video
+    ? selection.video.width && selection.video.height
+      ? `-${selection.video.width}x${selection.video.height}`
+      : selection.video.height
+        ? `-${selection.video.height}p`
+        : ''
     : selection.audioOnly
       ? '-audio'
       : '';
@@ -355,57 +541,352 @@ async function downloadDashTrack(job, representation, role) {
   return new Blob(chunks, { type });
 }
 
-async function muxDashTracks(job, videoBlob, audioBlob) {
+function preferredContainer(...values) {
+  const text = values.filter(Boolean).join(' ').toLowerCase();
+  const modernVideo = /vp0?[89]|av01/.test(text);
+  const webmAudio = /opus|vorbis/.test(text);
+  const mp4Audio = /mp4a|aac|audio\/mp4|audio\/m4a/.test(text);
+  if (webmAudio || (modernVideo && !mp4Audio)) return 'webm';
+  return 'mp4';
+}
+
+async function muxMedia(job, videoBlob, audioBlob, container = 'mp4') {
   let output = null;
   try {
-    const videoInput = new Input({ source: new BlobSource(videoBlob), formats: ALL_FORMATS });
-    const audioInput = new Input({ source: new BlobSource(audioBlob), formats: ALL_FORMATS });
-    output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
+    const webm = container === 'webm';
+    const videoInput = videoBlob
+      ? new Input({ source: new BlobSource(videoBlob), formats: ALL_FORMATS })
+      : null;
+    const audioInput = audioBlob
+      ? new Input({ source: new BlobSource(audioBlob), formats: ALL_FORMATS })
+      : null;
+    if (!videoInput && !audioInput) throw new Error('There are no tracks to mux.');
 
-    const videoPart = await Conversion.init({
-      input: videoInput,
-      output,
-      audio: { discard: true },
-      copy: { mode: 'forced' },
-      composable: true,
+    output = new Output({
+      format: webm ? new WebMOutputFormat() : new Mp4OutputFormat(),
+      target: new BufferTarget(),
     });
-    const audioPart = await Conversion.init({
-      input: audioInput,
-      output,
-      video: { discard: true },
-      copy: { mode: 'forced' },
-      composable: true,
-    });
+    const parts = [];
+    if (videoInput) {
+      parts.push(
+        await Conversion.init({
+          input: videoInput,
+          output,
+          audio: { discard: true },
+          copy: { mode: 'forced' },
+          composable: true,
+        }),
+      );
+    }
+    if (audioInput) {
+      parts.push(
+        await Conversion.init({
+          input: audioInput,
+          output,
+          video: { discard: true },
+          copy: { mode: 'forced' },
+          composable: true,
+        }),
+      );
+    }
 
-    if (!videoPart.isValid || !audioPart.isValid) {
-      const reasons = [...videoPart.discardedTracks, ...audioPart.discardedTracks]
+    if (parts.some((part) => !part.isValid)) {
+      const reasons = parts
+        .flatMap((part) => part.discardedTracks)
         .map((item) => item?.reason || item?.track?.type || 'unsupported track')
         .slice(0, 3)
         .join('; ');
-      throw new Error(`Local video/audio muxing failed${reasons ? `: ${reasons}` : '.'}`);
+      throw new Error(`Local muxing failed${reasons ? `: ${reasons}` : '.'}`);
     }
 
     await output.start();
     for (let until = 1; until <= 200_000; until += 1) {
       throwIfAborted(job);
-      await Promise.all([
-        videoPart.execute({ until }),
-        audioPart.execute({ until }),
-      ]);
-      if (videoPart.state === 'done' && audioPart.state === 'done') break;
+      await Promise.all(parts.map((part) => part.execute({ until })));
+      if (parts.every((part) => part.state === 'done')) break;
       if (until % 10 === 0) {
-        sendProgress(job, 'saving', 'Muxing video + audio locally', true, true);
+        sendProgress(
+          job,
+          'saving',
+          audioBlob ? 'Muxing video + audio locally' : 'Remuxing video locally',
+          true,
+          true,
+        );
       }
       if (until === 200_000) throw new Error('Local muxing did not finish.');
     }
     await output.finalize();
-    return new Blob([output.target.buffer], { type: 'video/mp4' });
+    return {
+      blob: new Blob([output.target.buffer], {
+        type: webm ? 'video/webm' : 'video/mp4',
+      }),
+      extension: webm ? '.webm' : '.mp4',
+      mime: webm ? 'video/webm' : 'video/mp4',
+    };
   } catch (error) {
     if (output && typeof output.cancel === 'function') {
       await output.cancel().catch(() => {});
     }
     throw error;
   }
+}
+
+async function muxDashTracks(job, videoBlob, audioBlob) {
+  const result = await muxMedia(job, videoBlob, audioBlob, 'mp4');
+  return result.blob;
+}
+
+async function fetchBilibiliJson(job, url) {
+  throwIfAborted(job);
+  let pageError = null;
+  try {
+    // The page-context fetch runs in the service worker and cannot accept an
+    // AbortSignal. Stop waiting for it as soon as the user cancels; the
+    // eventual response is ignored.
+    const page = await abortable(
+      sendAndWait({
+        type: MSG.BILI_PAGE_FETCH,
+        tabId: job.tabId,
+        url,
+      }),
+      job.controller.signal,
+    );
+    if (page?.ok && typeof page.text === 'string') {
+      return JSON.parse(page.text);
+    }
+    if (page?.error) pageError = new Error(page.error);
+  } catch (error) {
+    pageError = error;
+  }
+
+  // Fallback for tabs where the page context cannot fetch the API (for example
+  // a local test page). On a real Bilibili tab the page-context path above uses
+  // the page's own session and is preferred.
+  const response = await fetchWithRetry(
+    url,
+    {
+      credentials: 'include',
+      cache: 'no-store',
+      signal: job.controller.signal,
+    },
+    2,
+  );
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw pageError || new Error('Bilibili API returned invalid JSON.');
+  }
+}
+
+async function runBilibiliJob(job, requestedSettings) {
+  sendProgress(job, 'resolving', 'Reading Bilibili playurl', true, true);
+
+  // Ask for the highest quality the current session is entitled to, and also
+  // re-fetch the exact URL the page used. Some manifests/accounts only work via
+  // one of the two; pick whichever response actually contains the better track.
+  let wbiUrl = null;
+  try {
+    const navUrl = new URL('/x/web-interface/nav', new URL(job.url).origin).href;
+    const nav = await fetchBilibiliJson(job, navUrl);
+    const keys = extractWbiKeys(nav);
+    if (keys) {
+      wbiUrl = buildBilibiliWbiPlayurlUrl(job.url, keys.imgKey, keys.subKey);
+    }
+  } catch (error) {
+    if (job.controller.signal.aborted) throw error;
+    // Legacy/captured playurl candidates below still work without WBI.
+  }
+
+  const candidates = [
+    ...new Set([wbiUrl, buildBilibiliPlayurlUrl(job.url), job.url].filter(Boolean)),
+  ];
+  let best = null;
+  let lastError = null;
+  for (const candidate of candidates) {
+    throwIfAborted(job);
+    try {
+      const payload = await fetchBilibiliJson(job, candidate);
+      const playurl = parseBilibiliPlayurl(payload, candidate);
+      const selection = selectBilibiliTracks(
+        playurl,
+        Number(requestedSettings.maxHeight) || 0,
+        job.qualityId,
+      );
+      const score =
+        (Number(selection.height) || 0) * 1_000_000_000 +
+        (Number(selection.video?.bandwidth) || 0);
+      if (!best || score > best.score) {
+        best = { playurl, selection, score };
+      }
+    } catch (error) {
+      if (job.controller.signal.aborted) throw error;
+      lastError = error;
+    }
+  }
+  if (!best) {
+    throw lastError || new Error('Could not read the Bilibili playurl response.');
+  }
+  const { playurl, selection } = best;
+  const qualityHint =
+    Number(selection.height) > 0 && Number(selection.height) < 720 &&
+    (playurl.acceptQuality || []).some((quality) => quality >= 80)
+      ? ' · sign in to Bilibili for HD'
+      : '';
+  const qualityLabel =
+    selection.width && selection.height
+      ? `${selection.width}×${selection.height}`
+      : selection.height
+        ? `${selection.height}p`
+        : '?';
+  if (selection.mode === 'dash') {
+    sendProgress(
+      job,
+      'resolving',
+      `Bilibili ${qualityLabel}${qualityHint}`,
+      true,
+      true,
+    );
+  }
+
+  if (selection.mode === 'durl') {
+    sendProgress(job, 'downloading', 'Downloading Bilibili video', false, true);
+    const data = await fetchBilibiliTrack(
+      job,
+      { url: selection.segment.url, backupUrls: [] },
+      'video',
+    );
+    const extension = selection.segment.url.toLowerCase().includes('.flv') ? '.flv' : '.mp4';
+    const mime = extension === '.flv' ? 'video/x-flv' : 'video/mp4';
+    await finishBilibili(
+      job,
+      new Blob([data], { type: mime }),
+      extension,
+      mime,
+      '-bilibili',
+    );
+    return;
+  }
+
+  job.total = selection.audio ? 2 : 1;
+  job.done = 0;
+  job.state = 'downloading';
+  job.phase = `Downloading Bilibili video (${qualityLabel}${qualityHint})`;
+  sendProgress(job, 'downloading', job.phase, false, true);
+
+  // Video and audio are independent; fetch them in parallel to cut wall time.
+  job.total = selection.audio ? 2 : 1;
+  job.done = 0;
+  job.phase = selection.audio
+    ? 'Downloading Bilibili video + audio (parallel)'
+    : 'Downloading Bilibili video';
+  sendProgress(job, 'downloading', job.phase, false, true);
+
+  const trackPromises = [
+    fetchBilibiliTrack(job, selection.video, 'video').then((data) => {
+      job.done += 1;
+      job.percent = Math.round((job.done / job.total) * 100);
+      sendProgress(job, 'downloading', 'Downloaded Bilibili video', false, true);
+      return data;
+    }),
+  ];
+  if (selection.audio) {
+    trackPromises.push(
+      fetchBilibiliTrack(job, selection.audio, 'audio').then((data) => {
+        job.done += 1;
+        job.percent = Math.round((job.done / job.total) * 100);
+        sendProgress(job, 'downloading', 'Downloaded Bilibili audio', false, true);
+        return data;
+      }),
+    );
+  }
+  const [videoData, audioData] = await Promise.all(trackPromises);
+  throwIfAborted(job);
+
+  const videoBlob = new Blob([videoData], {
+    type: selection.video.mimeType || 'video/mp4',
+  });
+  let outputBlob;
+  let extension;
+  let mime;
+  if (audioData) {
+    const audioBlob = new Blob([audioData], {
+      type: selection.audio.mimeType || 'audio/mp4',
+    });
+    sendProgress(job, 'saving', 'Muxing Bilibili video + audio locally', true, true);
+    outputBlob = await muxDashTracks(job, videoBlob, audioBlob);
+    extension = '.mp4';
+    mime = 'video/mp4';
+  } else {
+    outputBlob = videoBlob;
+    extension = '.mp4';
+    mime = 'video/mp4';
+  }
+
+  const suffix =
+    selection.width && selection.height
+      ? `-${selection.width}x${selection.height}`
+      : selection.height
+        ? `-${selection.height}p`
+        : '-bilibili';
+  await finishBilibili(job, outputBlob, extension, mime, suffix);
+}
+
+async function fetchBilibiliTrack(job, track, role) {
+  const urls = [track.url, ...(track.backupUrls || [])].filter(isHttpUrl);
+  if (!urls.length) throw new Error(`Bilibili ${role} track has no HTTP(S) URL.`);
+  let lastError = null;
+  for (const url of urls) {
+    throwIfAborted(job);
+    try {
+      const response = await fetchWithRetry(
+        url,
+        {
+          credentials: 'include',
+          cache: 'no-store',
+          signal: job.controller.signal,
+        },
+        2,
+      );
+      const data = new Uint8Array(await response.arrayBuffer());
+      throwIfAborted(job);
+      if (!data.byteLength) throw new Error('Bilibili media response was empty.');
+      job.bytes += data.byteLength;
+      return data;
+    } catch (error) {
+      if (job.controller.signal.aborted) throw error;
+      lastError = error;
+    }
+  }
+  throw lastError || new Error(`Could not download Bilibili ${role} track.`);
+}
+
+async function finishBilibili(job, blob, extension, mime, suffix) {
+  throwIfAborted(job);
+  const base = suggestBaseName({ pageTitle: job.pageTitle, url: job.url });
+  const filename = `${sanitizeFilename(`${base}${suffix}`, 'media', 100)}${extension}`;
+  job.name = filename;
+  job.percent = 100;
+  job.state = 'saving';
+  job.phase = 'Assembling file';
+  sendProgress(job, 'saving', 'Assembling file', true, true);
+
+  const blobUrl = URL.createObjectURL(blob);
+  job.blobUrl = blobUrl;
+  await sendComplete({
+    type: MSG.COMPLETE,
+    epoch: job.epoch,
+    kind: 'bilibili',
+    jobId: job.id,
+    itemId: job.itemId,
+    tabId: job.tabId,
+    name: filename,
+    filename,
+    blobUrl,
+    size: blob.size,
+    mime,
+    bilibili: true,
+  });
 }
 
 async function sendComplete(message) {  let lastError = null;
@@ -547,7 +1028,14 @@ async function fetchWithRetry(url, init, attempts = 3) {
     }
 
     if (response.ok) return response;
-    if (response.status === 408 || response.status === 429 || response.status >= 500) {
+    // CDNs (notably YouTube's) can return a transient 403 under load. Retry
+    // it like 429/5xx; a genuinely expired URL still fails after the attempts.
+    if (
+      response.status === 403 ||
+      response.status === 408 ||
+      response.status === 429 ||
+      response.status >= 500
+    ) {
       lastError = new Error(`HTTP ${response.status}`);
       await delay(500 * (attempt + 1), init.signal);
       continue;
@@ -558,6 +1046,7 @@ async function fetchWithRetry(url, init, attempts = 3) {
 }
 
 function sendProgress(job, state, phase, indeterminate, force) {
+  if (job.canceled) return;
   job.state = state;
   job.phase = phase;
   const now = Date.now();
@@ -654,6 +1143,28 @@ function throwIfAborted(job) {
 
 function abortError() {
   return new DOMException('Aborted', 'AbortError');
+}
+
+function abortable(promise, signal) {
+  if (signal?.aborted) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(abortError());
+    };
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
 }
 
 function delay(ms, signal) {

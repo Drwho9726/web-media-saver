@@ -10,10 +10,14 @@ const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 
 const JS_FILES = [
   'background.js',
+  'lib/bilibili.js',
   'lib/dash.js',
   'lib/hls.js',
+  'lib/md5.js',
   'lib/shared.js',
+  'lib/wbi.js',
   'lib/util.js',
+  'lib/youtube.js',
   'offscreen/offscreen.js',
   'popup/popup.js',
   'options/options.js',
@@ -26,7 +30,7 @@ test('manifest is MV3 with the expected minimal permissions', () => {
 
   assert.deepEqual(
     [...manifest.permissions].sort(),
-    ['downloads', 'offscreen', 'storage', 'webRequest'],
+    ['declarativeNetRequest', 'downloads', 'offscreen', 'scripting', 'storage', 'webRequest'],
   );
   assert.deepEqual(
     [...manifest.host_permissions].sort(),
@@ -38,7 +42,6 @@ test('manifest is MV3 with the expected minimal permissions', () => {
     'activeTab',
     'cookies',
     'history',
-    'scripting',
     'webRequestBlocking',
     'clipboardRead',
   ]) {
@@ -114,11 +117,17 @@ test('extension scripts contain no remote code or sync storage', () => {
     assert.doesNotMatch(source, /chrome\.storage\.sync/, `sync storage in ${file}`);
     assert.doesNotMatch(source, /document\.cookie/, `cookie access in ${file}`);
 
-    // The only remote-looking string literals allowed are webRequest filters.
+    // Allowed URL literals: webRequest filters and the Bilibili Referer set by
+    // the temporary declarativeNetRequest rule.
+    const allowedUrls = new Set([
+      'http://*/*',
+      'https://*/*',
+      'https://www.bilibili.com/',
+    ]);
     for (const match of source.matchAll(/['"`](https?:\/\/[^'"`]+)['"`]/g)) {
       assert.ok(
-        match[1] === 'http://*/*' || match[1] === 'https://*/*',
-        `unexpected URL literal in ${file}`,
+        allowedUrls.has(match[1]),
+        `unexpected URL literal in ${file}: ${match[1]}`,
       );
     }
   }

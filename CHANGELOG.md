@@ -2,6 +2,38 @@
 
 All notable changes to Web Media Saver are documented here.
 
+## v1.2.1 — 2026-12-06
+
+- **HLS quality selector**: when a master exposes multiple real variants, the panel lists each one with actual resolution, bitrate and codec (for example `1920×1080 · 3.90 Mbps · VP9` vs `1920×1080 · 2.00 Mbps · H.264`). The selected variant key is passed to the downloader and matched exactly.
+- **No silent quality drop**: the default HLS variant is again the highest real resolution/bitrate instead of preferring a lower-bitrate AVC variant. Codec compatibility is now an explicit user choice.
+- **YouTube high quality + audio**: selecting the high-bitrate 1080P VP9 variant still includes the original audio track and is muxed locally into MP4/WebM; the old 1080P VP9 video-only file can be replaced by a new download with sound.
+- Max-height settings are now only the default; an explicit variant choice overrides the cap.
+
+## v1.2.0 — 2026-12-06
+
+- **Cancel fix**: cancellation now marks the job before any await, aborts offscreen fetches, closes the hidden document, and guards the `chrome.downloads.download()` saving race. A canceled job can no longer leave a file behind.
+- **Bilibili real quality selection**: the popup lists only actual `dash.video` tracks with real `width×height`, bitrate and codec; choose one before downloading and that exact quality id is fetched. No `accept_quality` fake labels.
+- **Bilibili duplicate suppression**: raw `.m4s` video/audio fragments are no longer listed as separate items, preventing accidental silent video downloads.
+- **HLS alternate audio**: parse `EXT-X-MEDIA` audio renditions, download the matching playlist and mux it locally. Original-language audio is preferred over dubs (YouTube marks every language `AUTOSELECT=YES` with no `DEFAULT`).
+- **YouTube HLS**: recognize `manifest.googlevideo.com/.../hls_variant` and `hls_playlist` URLs; redirect a media-playlist job to the sibling master so audio is included. Standard HLS only; SABR/MSE-only sessions are unchanged.
+- **Browser-compatible output**: choose the container from actual codecs — AVC/AAC → MP4, VP9/Opus → WebM. HLS quality defaults to the highest real resolution/bitrate, and the panel lists every actual variant (including codec and bitrate) so compatibility is an explicit choice. DASH still prefers AVC at the same resolution. Filenames use real `width×height` instead of misleading `${height}p` labels.
+- **YouTube companion audio**: if a YouTube HLS/DASH video and a separate audio request were both detected, the audio is fetched and muxed even when the manifest itself has no audio rendition.
+- **Reliability**: transient CDN HTTP 403 is retried with backoff; 54-minute YouTube HLS master tested end-to-end with video + original AAC audio.
+- **Tests**: now 70 unit tests, including AVC-over-VP9 selection, HLS alternate-audio parsing, real Bilibili quality selection and YouTube HLS master pairing; headless HLS tests cover AVC/AAC MP4 and VP9/Opus WebM, plus slow-HLS cancellation.
+
+## v1.1.0 — 2026-12-06
+
+- Bilibili UGC adapter: capture the page's `playurl` JSON request, re-fetch it with the browser session, and extract separate DASH video/audio tracks.
+- Bilibili video/audio tracks are downloaded in parallel to reduce wall time.
+- Bilibili WBI signing + page-context fetch: a one-off `scripting` call in the Bilibili tab uses the page's own login session; the extension requests the highest entitled `qn` without reading/exporting cookie values.
+- Prefer the highest available resolution (respecting the max-height setting), with AVC/H.264 preferred over HEVC/AV1 at the same resolution.
+- Download both Bilibili tracks and mux them locally into one MP4 with Mediabunny; no server-side processing.
+- Temporary `declarativeNetRequest` session rules add the Bilibili Referer for CDN requests containing `upgcxcode` or `bilivideo`; rules are removed when no Bilibili job is active.
+- Quality: requests the highest entitled `qn` via the legacy playurl and the page's original playurl, then picks the best returned track; uses the browser login session through `credentials: include` (no cookie read/export).
+- Verified end-to-end against BV1bBse6rE5u: 480p H.264 + AAC MP4, ffmpeg decode clean (no login used); logged-in sessions can receive 720p/1080p according to the account.
+- Refuses Bilibili DRM/paid access bypasses; high resolutions may require the user's own login/VIP cookies.
+- New unit tests for playurl parsing, quality/codec selection, durl handling and API errors.
+
 ## v1.0.0 — 2026-12-05
 
 - First public release as **Web Media Saver** (developed earlier under the working name "Media Fetch").

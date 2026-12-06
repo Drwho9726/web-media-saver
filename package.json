@@ -1,6 +1,6 @@
 {
   "name": "web-media-saver",
-  "version": "1.0.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "description": "Open-source Chrome MV3 extension that detects HLS and direct media requests and saves them locally.",

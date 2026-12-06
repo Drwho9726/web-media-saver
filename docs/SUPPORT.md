@@ -20,18 +20,22 @@
 |---|---|---|
 | 直链 MP4 / WebM / MKV / MOV / MP3 / M4A / AAC / FLAC / OGG / OPUS / WAV | ✅ 支持 | 交给 Chrome 原生下载器，大文件不受扩展内存限制 |
 | HLS VOD，MPEG-TS 分片，音视频复用 | ✅ 支持 | 合并为 `.ts`，VLC/ffmpeg 可播放或转封装 |
-| HLS VOD，fMP4 分片（`EXT-X-MAP`） | ✅ 支持 | 合并为 `.mp4` |
+| HLS VOD，fMP4 分片（`EXT-X-MAP`） | ✅ 支持 | H.264/AAC 输出 `.mp4`；VP9/Opus 等按编码输出 `.webm` |
 | HLS AES-128（CBC/PKCS#7） | ✅ 支持 | 本机 WebCrypto 解密 |
 | HLS `EXT-X-BYTERANGE` | ✅ 支持 | 单文件分片范围请求 |
-| HLS 独立音轨（`EXT-X-MEDIA` 分离音频） | ⚠️ 不支持 | 可能只下载到视频轨，需要混流器 |
+| HLS 独立音轨（`EXT-X-MEDIA` 分离音频） | ✅ 支持 | 下载独立音轨并与 fMP4 视频本地混流；YouTube 多语言音轨优先 original |
+| HLS 独立音轨 + MPEG-TS 视频 | ⚠️ 可能失败 | 容器/编码无法混流时明确报错，不生成无声文件 |
 | HLS 直播 | ⚠️ 仅快照 | 保存点击时播放列表窗口，不持续录制 |
 | LL-HLS（部分分片/阻塞播放列表） | ⚠️ 部分支持 | 取决于播放列表是否包含完整分片 |
 | DASH 静态 VOD（`.mpd`） | ✅ 支持 | `SegmentTemplate` / `SegmentList` / `SegmentBase`，fMP4 或 TS 分片 |
 | DASH 分离音视频（video/audio 两个 Representation） | ✅ 支持 | 视频/音频分别下载，本地混流为一个 MP4 |
+| Bilibili 普通视频（playurl JSON，非 DRM） | ✅ 支持 | 捕获页面 playurl + 最高 qn 请求；面板只列出实际返回轨道（真实宽×高/码率/编码）并可逐条选择；分离 DASH 本地混流；未登录通常 480P，登录 720P/1080P，大会员更高；站点改版可能失效 |
+| YouTube HLS（`hls_variant` / `hls_playlist`） | ⚠️ 条件支持 | 仅在页面实际请求标准 HLS 时可用；下载 master，自动选原始音轨并本地混流；媒体播放列表会重定向到同一 master；SABR/MSE-only 会话不支持 |
 | DASH 直播（`type="dynamic"`） | ❌ 不支持 | 需要持续录制/时间轴同步，当前明确拒绝 |
+| Bilibili 付费/DRM/地区限制内容 | 🚫 不绕过 | 只使用页面当前账号本来就能获取的 playurl；不破解签名、不绕过付费 |
 | 多 Period DASH | ❌ 不支持 | 当前只支持单 Period |
 | DASH `ContentProtection` / CENC | 🚫 明确拒绝 | 包括 Widevine / PlayReady / FairPlay 等；不绕过访问控制 |
-| MSE-only 播放器（YouTube、Netflix 等） | ❌ 不支持 | 没有可直接下载的单一媒体文件，常与 DRM 绑定 |
+| MSE-only 播放器（SABR-only YouTube、Netflix 等） | ❌ 不支持 | 没有可直接下载的完整媒体清单/单一文件，常与 DRM 或自定义协议绑定 |
 | DRM：Widevine / PlayReady / FairPlay / SAMPLE-AES | 🚫 明确拒绝 | 不绕过访问控制，不抓屏，不提取密钥 |
 | `blob:` / MediaRecorder 生成流 | ❌ 不支持 | 数据在页面上下文内，扩展不注入脚本读取 |
 | 需要 `Referer` / 自定义请求头 / 特殊签名的站点 | ⚠️ 可能失败 | 扩展无法设置任意 Referer；可复制 URL 用其他工具 |
@@ -46,12 +50,14 @@
 
 ## 覆盖率现状与下一步
 
-已落地：直链、HLS（TS/fMP4/AES-128）、非 DRM 单 Period DASH（`SegmentTemplate` / `SegmentList` / `SegmentBase`，本地混流）。
+已落地：直链、HLS（TS/fMP4/AES-128/`EXT-X-MEDIA` 独立音轨）、非 DRM 单 Period DASH（`SegmentTemplate` / `SegmentList` / `SegmentBase`，本地混流）、Bilibili 普通视频 playurl（真实清晰度选择 + 分离音视频 + 临时 Referer 规则）、YouTube 标准 HLS（master 配对 + 原始音轨 + 本地混流）。
 
 | 方案 | 覆盖率提升 | 代价 | 状态 |
 |---|---|---|---|
 | DASH VOD 解析 + 本地混流器 | 高，覆盖大量非 DRM 的点播站 | 包体增大、混流实现复杂 | ✅ 已完成（Mediabunny） |
-| HLS 独立音轨混流 | 中 | 可复用现有混流器 | 下一步候选 |
+| Bilibili playurl 适配器 | 中，覆盖 B 站普通 UGC | 依赖站点接口/CDN Referer，可能失效 | ✅ 已完成（v1.1） |
+| HLS 独立音轨混流 | 中 | 可复用现有混流器 | ✅ 已完成（v1.2） |
+| YouTube 标准 HLS 适配器 | 中，仅 HLS 会话 | 依赖页面实际请求的 HLS master；SABR 会话无效 | ✅ 已完成（v1.2，条件支持） |
 | 多 Period DASH | 中 | 时间轴拼接/广告段处理 | 未实现 |
 | 可选 Referer（declarativeNetRequest） | 中 | 新权限、隐私面变大、逐站规则 | 视目标站点 |
 | LL-HLS 完整支持 | 低-中 | 部分分片/阻塞播放列表 | 依赖清单实现 |
@@ -62,6 +68,7 @@
 
 - 不调用本项目自己的服务器，不加载远程代码，不做遥测。
 - 对支持的媒体，检测、解密、合并、混流、保存全部在本机完成。
+- Bilibili 下载期间只对 `upgcxcode`/`bilivideo` 媒体请求临时补 Referer；任务结束或取消后立即移除会话规则。
 - 对不支持的情况**明确报错**，不伪造成功、不静默生成损坏文件。
 - 不绕过 DRM，不抓屏，不提取密钥，不破解签名。
 - 支持范围变化会更新本文档和 [SCOPE.md](SCOPE.md)。

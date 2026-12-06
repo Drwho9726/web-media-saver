@@ -135,6 +135,20 @@
               <td>Does not use sync storage, accounts or remote storage.</td>
             </tr>
             <tr>
+              <td><code>declarativeNetRequest</code></td>
+              <td>Only during a Bilibili download, set the Bilibili Referer for media CDN requests
+                whose URL contains <code>upgcxcode</code> or <code>bilivideo</code>.</td>
+              <td>Does not block or redirect requests; the session rule is removed when no Bilibili
+                download is active and is not used for other sites.</td>
+            </tr>
+            <tr>
+              <td><code>scripting</code></td>
+              <td>Only during a Bilibili download, execute one short fetch in the page context so the request uses
+                the page's existing login session.</td>
+              <td>Does not read/write the DOM, inject a persistent script or modify the page; only
+                <code>api.bilibili.com</code> nav/playurl paths are allowed.</td>
+            </tr>
+            <tr>
               <td><code>offscreen</code></td>
               <td>Run a hidden local page that assembles HLS segments and downloads/muxes DASH tracks into one MP4.</td>
               <td>Does not contact any service other than the media URLs already used by the page. The muxer
@@ -143,8 +157,9 @@
           </tbody>
         </table>
         <p class="fine">
-          No <code>tabs</code>, <code>cookies</code>, <code>history</code>, <code>scripting</code>
-          or <code>webRequestBlocking</code> permission. The extension contains no content scripts
+          No <code>tabs</code>, <code>cookies</code>, <code>history</code> or
+          <code>webRequestBlocking</code> permission. <code>scripting</code> is limited to the one-off
+          Bilibili page-context fetch. The extension contains no content scripts
           and loads no remote code.
         </p>
       </section>
@@ -152,7 +167,7 @@
       <section class="card">
         <h2>About</h2>
         <p>
-          Web Media Saver is an independent, open-source Chrome extension (MIT). DASH video/audio muxing
+          Web Media Saver is an independent, open-source Chrome extension (MIT). DASH/Bilibili video/audio muxing
           uses Mediabunny 1.66.5 (MPL-2.0), bundled locally. It is not affiliated with Video
           DownloadHelper, Google, or any streaming service.
         </p>

@@ -134,6 +134,39 @@ body {
   white-space: nowrap;
 }
 
+.quality-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 7px;
+}
+
+.quality-label {
+  flex: none;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.quality-select {
+  min-width: 0;
+  flex: 1;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+}
+
+.quality-select:disabled {
+  color: var(--muted);
+  opacity: 0.9;
+}
+
 .media-actions {
   display: flex;
   gap: 6px;

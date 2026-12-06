@@ -9,13 +9,19 @@ Web Media Saver 的目标是**媒体检测与下载全程在本机完成**。下
 | 页面请求媒体 | URL、响应头（Content-Type、Content-Length、Content-Disposition） | 扩展不发起请求，只观察页面已有请求 | 无 |
 | 嗅探列表 | 上述元数据 + 标签页标题/URL | 无 | `chrome.storage.session`（内存） |
 | 直链下载 | 文件字节 | Chrome 原生下载器访问媒体 URL | `下载/Web Media Saver/`（可配置） |
-| HLS 解析 | playlist 文本 | 隐藏页面重新请求同一 playlist | 无 |
+| HLS 解析 | playlist 文本（含 `EXT-X-MEDIA` 音轨 URI） | 隐藏页面重新请求同一 playlist / 音轨 playlist | 无 |
 | HLS 分片 | 分片字节、AES-128 密钥（如使用） | 隐藏页面请求同一分片/密钥地址 | 无（仅内存 Blob） |
-| HLS 保存 | 合并后的 Blob | 不经过网络 | `下载/Web Media Saver/`（可配置） |
+| HLS 混流 | 视频 + 独立音轨字节 | 无（本地 Mediabunny，不联网） | 混流后 Blob，随后保存 |
+| HLS 保存 | 合并/混流后的 Blob | 不经过网络 | `下载/Web Media Saver/`（可配置） |
 | DASH 解析 | MPD 文本 | 隐藏页面重新请求同一 MPD | 无 |
 | DASH 分片 | 视频/音频 init 与分片字节 | 隐藏页面请求同一媒体地址 | 无（仅内存 Blob） |
 | DASH 混流 | 两轨 fMP4 字节 | 无（本地 Mediabunny，不联网） | 混流后 Blob，随后保存 |
 | DASH 保存 | 混流后的 MP4 | 不经过网络 | `下载/Web Media Saver/`（可配置） |
+| Bilibili 解析 | 页面 playurl JSON（含视频/音频 DASH 地址） | 隐藏页面重新请求同一 playurl API（带该站点 cookie） | 无 |
+| Bilibili 媒体 | 视频/音频轨道字节 | 隐藏页面请求 playurl 返回的媒体 CDN 地址 | 无（仅内存 Blob） |
+| Bilibili 混流/保存 | 混流后的 MP4 | 混流不联网；仅保存 | `下载/Web Media Saver/`（可配置） |
+| YouTube HLS 解析 | 页面已请求的 `hls_variant` / `hls_playlist` 文本与音轨 URI | 隐藏页面重新请求同一 HLS 地址 | 无 |
+| YouTube HLS 媒体/混流/保存 | 视频/音频分片字节、混流后的 MP4/WebM | 隐藏页面请求同一媒体地址；混流不联网 | `下载/Web Media Saver/`（可配置） |
 | 设置 | 开关、画质上限、目录、Save As | 无 | `chrome.storage.local` |
 | 导出 | 设置 + 当前会话列表 + 任务状态 | 无 | 用户选择的 JSON 文件 |
 
@@ -41,18 +47,22 @@ Web Media Saver 的目标是**媒体检测与下载全程在本机完成**。下
 | `host_permissions`（仅 `http://*/*`、`https://*/*`） | 读取这些请求的响应头 | 不匹配 `file://`、`chrome://`、其他扩展页面 |
 | `downloads` | 保存用户点击的文件 | 不查询/遍历下载记录 |
 | `storage` | 本地设置与会话列表 | 不使用 `storage.sync` |
-| `offscreen` | 本地隐藏页面组装 HLS/DASH、混流 DASH 音视频 | 不访问第三方服务；请求目标仍是页面已使用的媒体地址；混流库已打包在扩展内 |
+| `offscreen` | 本地隐藏页面组装 HLS/DASH/Bilibili/YouTube HLS、混流音视频 | 不访问第三方服务；请求目标仍是页面已使用的媒体地址；混流库已打包在扩展内 |
+| `declarativeNetRequest` | 仅在 Bilibili 下载期间给 `upgcxcode`/`bilivideo` 媒体请求补 `Referer: https://www.bilibili.com/` | 不阻塞/重定向；会话规则只在任务期间存在，任务结束/取消后移除；不用于其他站点 |
+| `scripting` | 仅在 Bilibili 下载时在页面上下文执行一次性 `fetch` 读取 nav/playurl | 不读写 DOM、不常驻注入、不改页面；只允许 `api.bilibili.com` 的 nav/playurl 路径；不会导出页面数据 |
 
-没有 `tabs`、`cookies`、`history`、`scripting`、`webRequestBlocking` 权限；没有 content script，因此不读取页面 DOM、不注入脚本、不修改网页。
+没有 `tabs`、`cookies`、`history`、`webRequestBlocking` 权限；没有常驻 content script，因此不读取页面 DOM、不修改网页。`scripting` 仅用于 Bilibili 下载时的一次性页面上下文 `fetch`。
 
 ## 网络与 Cookie
 
 - 检测阶段：**零额外请求**，只读取浏览器已经发出的请求元数据。
 - 下载阶段：
   - 直链：交给 `chrome.downloads`，由 Chrome 发起下载。
-  - HLS：offscreen 页面使用 `fetch(..., { credentials: 'include' })` 请求页面已使用的 playlist、分片和 AES-128 密钥。请求会携带目标站点的 cookie，行为与页面自身一致。
+  - HLS：offscreen 页面使用 `fetch(..., { credentials: 'include' })` 请求页面已使用的 playlist、独立音轨 playlist、分片和 AES-128 密钥。请求会携带目标站点的 cookie，行为与页面自身一致。
   - DASH：offscreen 页面重新请求同一 MPD，再请求选中的视频/音频 init、分片和（如为 TS）对应的媒体地址；同样携带目标站点 cookie。
+  - YouTube HLS：只重新请求页面已请求过的 `hls_variant`/`hls_playlist` 及其音轨/分片地址；不解析 SABR，不新增站点 API 请求，也不读取 `ytInitialPlayerResponse` 或页面 DOM。
   - DASH 混流：使用打包在 `vendor/mediabunny.min.mjs` 的 Mediabunny 在本机内存中完成，不发起任何网络请求，也不加载 CDN。
+  - Bilibili：offscreen 重新请求页面已调用过的 playurl API，以及一个带 WBI 签名的最高 qn playurl。请求优先在 B 站页面上下文执行一次性 `fetch`，由页面自己的会话携带登录 cookie（包括 HttpOnly）；扩展不读取、不导出、不持久化 cookie 值，也没有申请 `cookies` 权限。Bilibili CDN 要求 Referer，因此下载期间临时启用 `upgcxcode`/`bilivideo` 的 Referer 会话规则。
   - 扩展不读取 `document.cookie`，也不调用 `chrome.cookies`；不会把 cookie 写入磁盘。
 - 部分站点依赖 `Referer` 或自定义请求头。扩展无法设置这些头，可能下载失败；请复制 URL 用其他工具处理，或使用桌面工具。
 - 签名 URL 可能包含临时 token。它们只会出现在以下位置：
@@ -81,7 +91,8 @@ Web Media Saver 的目标是**媒体检测与下载全程在本机完成**。下
 
 ## 已知边界
 
-- HLS/DASH 在内存中合并；DASH 还需要同时持有视频轨、音频轨和混流结果，超长视频可能耗尽内存，扩展会报错而不是静默损坏文件。
+- HLS/DASH/Bilibili/YouTube HLS 在内存中合并；独立音轨/分离音视频还需要同时持有视频轨、音频轨和混流结果，超长视频可能耗尽内存，扩展会报错而不是静默损坏文件。
+- Bilibili 适配依赖站点 playurl 接口和 CDN Referer；接口改版、风控、地区限制或付费内容可能导致失败。高画质取决于当前账号权限，扩展不做绕过。
 - Offscreen 文档在下载期间存在；保存完成且没有其他 HLS/DASH 任务时会关闭。浏览器内存压力下可能提前回收，导致任务失败。
 - 浏览器关闭会终止进行中的任务，并清空会话列表；已保存的文件不受影响。
 - 直播 HLS 只保存点击时窗口的快照；DASH 直播（dynamic）直接拒绝，不是持续录制。
