@@ -12,6 +12,7 @@ All notable changes to Web Media Saver are documented here.
 - Explicit refusal of DRM/CENC, SAMPLE-AES, live DASH and multi-Period manifests.
 - 47 unit tests + optional headless-Chrome E2E with a real ffmpeg-generated DASH stream.
 - Docs: README/README_EN, PRIVACY, SCOPE, SUPPORT, STORE, NOTICE, CONTRIBUTING, SECURITY, vendor license/SHA256.
+- GitHub Actions workflow for syntax checks and unit tests.
 
 ## v0.2.0 — 2026-12-05
 
