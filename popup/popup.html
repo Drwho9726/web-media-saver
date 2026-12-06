@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="color-scheme" content="light dark">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Web Media Saver</title>
+    <link rel="stylesheet" href="../ui/theme.css">
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="../icons/icon32.png" alt="" width="26" height="26">
+        <div class="brand-text">
+          <h1>Web Media Saver</h1>
+          <p id="tab-title" class="muted" title="">This tab</p>
+        </div>
+      </div>
+      <button id="open-options" class="icon-btn" type="button" title="Settings and data" aria-label="Settings and data">
+        <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+          <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 7h9M17 7h3M4 17h3M11 17h9M15 4v6M9 14v6"/>
+        </svg>
+      </button>
+    </header>
+
+    <div id="paused-banner" class="banner" hidden>
+      Detection is paused.
+      <button id="resume-detection" class="link" type="button">Resume</button>
+    </div>
+
+    <section id="jobs" class="jobs" aria-live="polite" hidden></section>
+
+    <main class="content">
+      <div class="section-head">
+        <span id="count-label">Detected media</span>
+        <button id="clear-tab" class="link" type="button" hidden>Clear</button>
+      </div>
+
+      <ul id="media-list" class="media-list"></ul>
+
+      <div id="empty" class="empty" hidden>
+        <div class="empty-mark" aria-hidden="true">◎</div>
+        <p><strong>No media detected yet</strong></p>
+        <p class="muted">
+          Start playback on this page, then reopen this panel. HLS playlists and direct
+          audio/video requests are detected automatically.
+        </p>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <span class="muted">Local only · no telemetry</span>
+      <a href="#" id="privacy-link">Data &amp; privacy</a>
+    </footer>
+
+    <div id="toast" class="toast" role="status" hidden></div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

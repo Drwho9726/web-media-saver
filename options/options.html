@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="color-scheme" content="light dark">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Web Media Saver — Settings</title>
+    <link rel="stylesheet" href="../ui/theme.css">
+    <link rel="stylesheet" href="options.css">
+  </head>
+  <body>
+    <header class="page-head">
+      <img src="../icons/icon48.png" alt="" width="38" height="38">
+      <div class="head-text">
+        <h1>Web Media Saver</h1>
+        <p class="muted">Settings, data and privacy</p>
+      </div>
+      <span id="version" class="version"></span>
+    </header>
+
+    <main class="page">
+      <section class="card">
+        <h2>Detection</h2>
+        <label class="row" for="detection-enabled">
+          <div class="row-text">
+            <strong>Detect media requests</strong>
+            <p class="muted">
+              Observe HTTP(S) request URLs and headers on pages you visit. Page content is never
+              read and requests are never modified.
+            </p>
+          </div>
+          <input id="detection-enabled" type="checkbox">
+        </label>
+
+        <label class="row" for="max-height">
+          <div class="row-text">
+            <strong>Preferred maximum quality</strong>
+            <p class="muted">
+              Used when an HLS master playlist offers several variants. If no variant fits, the
+              lowest available one is used.
+            </p>
+          </div>
+          <select id="max-height"></select>
+        </label>
+      </section>
+
+      <section class="card">
+        <h2>Saving</h2>
+        <label class="row" for="folder">
+          <div class="row-text">
+            <strong>Downloads folder</strong>
+            <p class="muted">
+              Relative to your browser's download directory. Path separators are replaced with
+              slashes and unsafe characters are removed.
+            </p>
+          </div>
+          <input id="folder" type="text" maxlength="120" spellcheck="false" autocomplete="off">
+        </label>
+
+        <label class="row" for="save-as">
+          <div class="row-text">
+            <strong>Ask where to save each file</strong>
+            <p class="muted">Shows the browser's Save As dialog for every download.</p>
+          </div>
+          <input id="save-as" type="checkbox">
+        </label>
+        <p id="save-status" class="status muted" role="status"></p>
+      </section>
+
+      <section class="card" id="data">
+        <h2>Data &amp; privacy</h2>
+        <p class="lede">
+          Everything stays on this device. Web Media Saver has no accounts, no telemetry, no analytics
+          and no remote servers of its own.
+        </p>
+
+        <div class="storage-grid">
+          <div class="storage-box">
+            <strong>Settings</strong>
+            <span class="muted"><code>chrome.storage.local</code></span>
+            <p>Persist until you clear them or uninstall the extension.</p>
+          </div>
+          <div class="storage-box">
+            <strong>Detection list</strong>
+            <span class="muted"><code>chrome.storage.session</code></span>
+            <p>Memory only. Cleared when Chrome closes; at most 20 tabs × 100 items.</p>
+          </div>
+          <div class="storage-box">
+            <strong>Downloaded files</strong>
+            <span class="muted">Your downloads folder</span>
+            <p>Managed by Chrome. Web Media Saver cannot read your download history.</p>
+          </div>
+        </div>
+
+        <h3>Current session</h3>
+        <div id="data-summary" class="summary"></div>
+
+        <div class="actions">
+          <button id="export-data" class="btn btn-secondary" type="button">Export data as JSON</button>
+          <button id="clear-data" class="btn btn-danger" type="button">Clear all data</button>
+        </div>
+        <p class="fine">
+          Export includes your settings, the current-session detection list (including media URLs)
+          and job status. Clear removes settings and detection data; files already saved are not
+          deleted.
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>Permissions</h2>
+        <table class="permissions">
+          <thead>
+            <tr>
+              <th>Permission</th>
+              <th>Why it is needed</th>
+              <th>What it does not do</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>webRequest</code><br>+ HTTP(S) host access</td>
+              <td>Read request URLs and response headers (content type, length, file name) to find
+                HLS playlists and direct media files.</td>
+              <td>Does not read page content, inject scripts, block or modify requests, or access
+                <code>file://</code> and <code>chrome://</code> pages.</td>
+            </tr>
+            <tr>
+              <td><code>downloads</code></td>
+              <td>Save the file you explicitly click, with controlled names and optional subfolder.</td>
+              <td>Does not call <code>downloads.search</code> or read your download history.</td>
+            </tr>
+            <tr>
+              <td><code>storage</code></td>
+              <td>Keep settings locally and a per-tab list for the current browser session.</td>
+              <td>Does not use sync storage, accounts or remote storage.</td>
+            </tr>
+            <tr>
+              <td><code>offscreen</code></td>
+              <td>Run a hidden local page that assembles HLS segments and downloads/muxes DASH tracks into one MP4.</td>
+              <td>Does not contact any service other than the media URLs already used by the page. The muxer
+                (Mediabunny, MPL-2.0) is bundled locally, not loaded from a CDN.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="fine">
+          No <code>tabs</code>, <code>cookies</code>, <code>history</code>, <code>scripting</code>
+          or <code>webRequestBlocking</code> permission. The extension contains no content scripts
+          and loads no remote code.
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>About</h2>
+        <p>
+          Web Media Saver is an independent, open-source Chrome extension (MIT). DASH video/audio muxing
+          uses Mediabunny 1.66.5 (MPL-2.0), bundled locally. It is not affiliated with Video
+          DownloadHelper, Google, or any streaming service.
+        </p>
+        <p class="fine">
+          Web Media Saver does not bypass DRM, SAMPLE-AES, FairPlay or Widevine, and cannot download
+          MSE-only players. Only save media you have the right to download, and respect each site's
+          terms and copyright.
+        </p>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" hidden></div>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

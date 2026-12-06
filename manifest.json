@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "Web Media Saver — HLS, DASH & media downloader",
+  "short_name": "Web Media Saver",
+  "version": "1.0.0",
+  "minimum_chrome_version": "116",
+  "description": "Detect HLS, DASH and direct video/audio requests on pages you visit and save them locally. No telemetry, no DRM bypass.",
+  "permissions": [
+    "webRequest",
+    "storage",
+    "downloads",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Web Media Saver",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}

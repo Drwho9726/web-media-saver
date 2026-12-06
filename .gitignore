@@ -1,0 +1,22 @@
+# Local test artifacts and release packaging
+dist/
+node_modules/
+*.zip
+*.crx
+*.pem
+
+# Local sample media / downloads used while testing
+test-media/
+test-downloads/
+*.mp4
+*.m4a
+*.m3u8
+*.ts
+*.mpd
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
