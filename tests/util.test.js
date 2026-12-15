@@ -3,18 +3,22 @@ import test from 'node:test';
 
 import {
   basenameFromUrl,
+  cleanPageTitle,
   contentRangeTotal,
   extensionForMime,
   extensionFromUrl,
   formatBytes,
   formatDuration,
+  guessKindFromFilename,
   guessKindFromMime,
   guessKindFromUrl,
   hashString,
   isHttpUrl,
+  isOpaqueMediaName,
   joinDownloadPath,
   mediaId,
   normalizeUrl,
+  pageIdentity,
   parseContentDispositionFilename,
   sanitizeFilename,
   sanitizeFolderPath,
@@ -33,6 +37,29 @@ test('normalizeUrl removes the fragment but keeps the query', () => {
   assert.equal(
     normalizeUrl('https://example.com/a.m3u8?token=abc#t=10'),
     'https://example.com/a.m3u8?token=abc',
+  );
+});
+
+test('pageIdentity ignores hash changes and SPA tracking params', () => {
+  assert.equal(
+    pageIdentity('https://example.com/watch?id=1#t=30'),
+    pageIdentity('https://example.com/watch?id=1#comments'),
+  );
+  assert.equal(
+    pageIdentity('https://www.bilibili.com/video/BV1abc?spm_id_from=333.1007&vd_source=xyz'),
+    pageIdentity('https://www.bilibili.com/video/BV1abc'),
+  );
+  assert.notEqual(
+    pageIdentity('https://www.bilibili.com/video/BV1abc?p=1'),
+    pageIdentity('https://www.bilibili.com/video/BV1abc?p=2'),
+  );
+  assert.equal(
+    pageIdentity('https://www.youtube.com/watch?v=abc123&t=45s&feature=youtu.be'),
+    pageIdentity('https://www.youtube.com/watch?v=abc123'),
+  );
+  assert.notEqual(
+    pageIdentity('https://www.youtube.com/watch?v=abc123'),
+    pageIdentity('https://www.youtube.com/watch?v=xyz789'),
   );
 });
 
@@ -80,6 +107,9 @@ test('media kind detection uses pathname and ignores HLS segments', () => {
   assert.equal(guessKindFromUrl('https://x.test/s1.ts'), null);
   assert.equal(guessKindFromUrl('https://x.test/s1.m4s'), null);
   assert.equal(guessKindFromUrl('https://x.test/page.html'), null);
+  assert.equal(guessKindFromFilename('lecture.mp4'), 'video');
+  assert.equal(guessKindFromFilename('master.m3u8'), 'hls');
+  assert.equal(guessKindFromFilename('seg0.m4s'), null);
 });
 
 test('MIME detection maps HLS/DASH and excludes TS segments', () => {
@@ -95,18 +125,44 @@ test('extension helpers use known media extensions only', () => {
   assert.equal(extensionFromUrl('https://x.test/a.MP4?x=1'), '.mp4');
   assert.equal(extensionFromUrl('https://x.test/a.php'), '');
   assert.equal(extensionForMime('video/mp4; codecs="avc1"'), '.mp4');
+  assert.equal(extensionForMime('video/x-flv'), '.flv');
+  assert.equal(extensionForMime('audio/webm'), '.webm');
   assert.equal(extensionForMime('audio/mpeg'), '.mp3');
   assert.equal(extensionForMime('application/octet-stream'), '');
 });
 
-test('suggestBaseName prefers title, then server filename, then URL', () => {
+test('cleanPageTitle strips platform suffixes and unread prefixes', () => {
+  assert.equal(cleanPageTitle('(12) My Tutorial - YouTube'), 'My Tutorial');
+  assert.equal(cleanPageTitle('番剧第1话_哔哩哔哩_bilibili'), '番剧第1话');
+  assert.equal(cleanPageTitle('https://example.com/watch'), '');
+  assert.equal(cleanPageTitle('Lecture 1'), 'Lecture 1');
+});
+
+test('isOpaqueMediaName flags hashes, numeric IDs, and generic names', () => {
+  assert.equal(isOpaqueMediaName('e3b0c44298fc1c14.mp4'), true);
+  assert.equal(isOpaqueMediaName('550e8400-e29b-41d4-a716-446655440000.mp4'), true);
+  assert.equal(isOpaqueMediaName('1234567890.mp4'), true);
+  assert.equal(isOpaqueMediaName('index.m3u8'), true);
+  assert.equal(isOpaqueMediaName('v1a9f3e2k1m7x4p0.mp4'), true);
+  assert.equal(isOpaqueMediaName('Lecture 1.mp4'), false);
+  assert.equal(isOpaqueMediaName('sample.mp4'), false);
+});
+
+test('suggestBaseName prefers title, then non-opaque filename, then URL', () => {
   assert.equal(
     suggestBaseName({
-      pageTitle: 'Lecture 1',
+      pageTitle: 'Lecture 1 - YouTube',
       serverFilename: 'file.mp4',
       url: 'https://x.test/video.mp4',
     }),
     'Lecture 1',
+  );
+  assert.equal(
+    suggestBaseName({
+      serverFilename: 'e3b0c44298fc1c14.mp4',
+      url: 'https://x.test/readable-clip.mp4',
+    }),
+    'readable-clip',
   );
   assert.equal(
     suggestBaseName({ serverFilename: 'file.mp4', url: 'https://x.test/video.mp4' }),

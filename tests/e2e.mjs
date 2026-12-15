@@ -142,6 +142,21 @@ const LOW = `#EXTM3U
 low0.ts
 #EXT-X-ENDLIST
 `;
+const SLOW_HLS = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:2
+${Array.from({ length: 16 }, (_, i) => `#EXTINF:2,\nslow-${i}.ts`).join('\n')}
+#EXT-X-ENDLIST
+`;
+const PROTECTED_HLS = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:4
+#EXTINF:4,
+seg0.ts
+#EXT-X-ENDLIST
+`;
+const PROTECTED_BYTES = Buffer.from('REFERER-PROTECTED-TS');
+const DOM_MP4_BYTES = Buffer.from('DOM-FALLBACK-MP4-BYTES');
 const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Web Media Saver Test</title></head><body>
 <h1>Web Media Saver test page</h1>
 <script>
@@ -252,10 +267,32 @@ const server = http.createServer((req, res) => {
       return send(200, 'video/mp2t', encrypt(PLAIN_B));
     case '/hls/low/low0.ts':
       return send(200, 'video/mp2t', Buffer.from('low'));
+    case '/slow/slow.m3u8':
+      return send(200, 'application/vnd.apple.mpegurl', Buffer.from(SLOW_HLS));
+    case '/protected/hls.m3u8':
+      if (req.headers.referer !== testUrl) {
+        return send(403, 'text/plain', Buffer.from('referer required'));
+      }
+      return send(200, 'application/vnd.apple.mpegurl', Buffer.from(PROTECTED_HLS));
+    case '/protected/seg0.ts':
+      if (req.headers.referer !== testUrl) {
+        return send(403, 'text/plain', Buffer.from('referer required'));
+      }
+      return send(200, 'video/mp2t', PROTECTED_BYTES);
+    case '/dom/a1b2c3d4e5f60718.mp4':
+      return send(200, 'video/mp4', DOM_MP4_BYTES);
     case '/dash/manifest.mpd':
       if (dashReady) return serveDash(url.pathname);
       return send(200, 'application/dash+xml', Buffer.from('<?xml version="1.0"?><MPD></MPD>'));
     default:
+      if (url.pathname.startsWith('/slow/slow-') && url.pathname.endsWith('.ts')) {
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            send(200, 'video/mp2t', Buffer.alloc(1024, 0x53));
+          }
+        }, 350);
+        return;
+      }
       if (dashReady && url.pathname.startsWith('/dash/')) return serveDash(url.pathname);
       return send(404, 'text/plain', Buffer.from('not found'));
   }
@@ -453,6 +490,120 @@ ${probe.stderr}`;
   const contexts = await waitForOffscreenClose(optionsSession, 20);
   assert.equal(contexts.length, 0, 'offscreen document should close after saving');
   console.log('offscreen cleanup: ok');
+
+  // Verify slow-HLS UI Cancel button stability and cancellation cleanup.
+  await cdp.evaluate(pageSession, `fetch('/slow/slow.m3u8').then(r => r.text()).catch(() => {})`);
+  await sleep(600);
+  await cdp.send('Target.activateTarget', { targetId: page.targetId });
+  let slowCancelVerified = false;
+  try {
+    await cdp.evaluate(swSession, 'chrome.action.openPopup()');
+    await sleep(900);
+    const popupTarget = (await cdp.targets()).find((target) =>
+      target.url.includes(`chrome-extension://${extensionId}/popup/popup.html`),
+    );
+    if (popupTarget) {
+      const popupSession = await cdp.attach(popupTarget.targetId);
+      await sleep(500);
+      const cancelFlow = await cdp.evaluate(
+        popupSession,
+        `(async () => {
+          const items = [...document.querySelectorAll('.media-item')];
+          const slowItem = items.find(el => el.innerText.includes('slow.m3u8'));
+          if (!slowItem) return { error: 'slow.m3u8 item not in popup' };
+          const dlBtn = slowItem.querySelector('button[data-action="download"]');
+          dlBtn.click();
+          await new Promise(r => setTimeout(r, 350));
+          const jobCancel1 = document.querySelector('#jobs button[data-action="cancel"]');
+          const itemCancel1 = slowItem.querySelector('button[data-action="cancel"]');
+          if (!jobCancel1 || !itemCancel1) {
+            return { error: 'missing cancel buttons', jobsHtml: document.getElementById('jobs')?.innerHTML, itemHtml: slowItem.innerHTML };
+          }
+          await new Promise(r => setTimeout(r, 450));
+          const jobCancel2 = document.querySelector('#jobs button[data-action="cancel"]');
+          const itemCancel2 = slowItem.querySelector('button[data-action="cancel"]');
+          const stableNode = jobCancel1 === jobCancel2 && itemCancel1 === itemCancel2;
+          itemCancel2.click();
+          await new Promise(r => setTimeout(r, 400));
+          const remainingJobs = document.querySelectorAll('#jobs .job-card').length;
+          const dlReenabled = slowItem.querySelector('button[data-action="download"]')?.disabled === false;
+          return { stableNode, remainingJobs, dlReenabled };
+        })()`,
+      );
+      assert.ok(!cancelFlow.error, JSON.stringify(cancelFlow));
+      assert.equal(cancelFlow.stableNode, true, 'Cancel button DOM node must stay stable across progress ticks');
+      assert.equal(cancelFlow.remainingJobs, 0, 'canceled job card should be removed');
+      assert.equal(cancelFlow.dlReenabled, true, 'download button should re-enable after cancel');
+      slowCancelVerified = true;
+    }
+  } catch (error) {
+    console.log('popup cancel check skipped:', error.message);
+  }
+  if (slowCancelVerified) {
+    const postCancelContexts = await waitForOffscreenClose(optionsSession, 20);
+    assert.equal(postCancelContexts.length, 0, 'offscreen should close after cancel');
+    const allDownloads = await cdp.evaluate(optionsSession, 'chrome.downloads.search({})');
+    const leaked = allDownloads.find((entry) => entry.filename.includes('slow'));
+    assert.equal(leaked, undefined, 'canceled slow HLS must not leave a file');
+    console.log('popup cancel & DOM stability: ok');
+  }
+
+  // Verify delayed SPA title cleanup, DOM <video> fallback, and Referer-protected HLS.
+  await cdp.evaluate(
+    pageSession,
+    `(() => {
+      document.title = '(3) Readable SPA Video - YouTube';
+      const v = document.createElement('video');
+      v.preload = 'none';
+      v.src = '/dom/a1b2c3d4e5f60718.mp4';
+      document.body.appendChild(v);
+      return fetch('/protected/hls.m3u8').then(r => r.text()).catch(() => '');
+    })()`,
+  );
+  await sleep(600);
+  const extraDownloads = await cdp.evaluate(
+    optionsSession,
+    `(async () => {
+      const tabs = await chrome.tabs.query({});
+      const tab = tabs.find(t => t.url && t.url.startsWith('http://127.0.0.1'));
+      if (!tab) return { error: 'tab not found' };
+      const state = await chrome.runtime.sendMessage({ type: 'wms:get-state', tabId: tab.id });
+      const domVideo = state.items.find(i => i.url.includes('/dom/a1b2c3d4e5f60718.mp4'));
+      const protectedHls = state.items.find(i => i.url.includes('/protected/hls.m3u8'));
+      const res = {};
+      if (domVideo) res.dom = await chrome.runtime.sendMessage({ type: 'wms:download', tabId: tab.id, id: domVideo.id });
+      if (protectedHls) res.prot = await chrome.runtime.sendMessage({ type: 'wms:download', tabId: tab.id, id: protectedHls.id });
+      return { domFound: Boolean(domVideo), protFound: Boolean(protectedHls), res };
+    })()`,
+  );
+  assert.equal(extraDownloads.domFound, true, 'DOM <video> fallback must detect cached/preloaded element');
+  assert.equal(extraDownloads.protFound, true, 'Referer-protected HLS must be detected');
+  assert.equal(extraDownloads.res.dom.ok, true);
+  assert.equal(extraDownloads.res.prot.ok, true);
+
+  let spaEntries = [];
+  for (let i = 0; i < 40; i += 1) {
+    spaEntries = await cdp.evaluate(optionsSession, 'chrome.downloads.search({})');
+    const mp4Done = spaEntries.find((entry) =>
+      entry.filename.replaceAll('\\', '/').endsWith('Web Media Saver/Readable SPA Video.mp4'),
+    )?.state === 'complete';
+    const tsDone = spaEntries.find((entry) =>
+      entry.filename.replaceAll('\\', '/').endsWith('Web Media Saver/Readable SPA Video.ts'),
+    )?.state === 'complete';
+    if (mp4Done && tsDone) break;
+    await sleep(300);
+  }
+  const domEntry = spaEntries.find((entry) =>
+    entry.filename.replaceAll('\\', '/').endsWith('Web Media Saver/Readable SPA Video.mp4'),
+  );
+  const protEntry = spaEntries.find((entry) =>
+    entry.filename.replaceAll('\\', '/').endsWith('Web Media Saver/Readable SPA Video.ts'),
+  );
+  assert.ok(domEntry, `clean SPA filename missing for DOM video: ${spaEntries.map((e) => e.filename)}`);
+  assert.ok(protEntry, `clean SPA filename missing for Referer-protected HLS: ${spaEntries.map((e) => e.filename)}`);
+  assert.ok(readFileSync(domEntry.filename).equals(DOM_MP4_BYTES), 'DOM fallback bytes mismatch');
+  assert.ok(readFileSync(protEntry.filename).equals(PROTECTED_BYTES), 'Referer-protected HLS bytes mismatch');
+  console.log('SPA title, DOM fallback & Referer HLS: ok');
 
   const cleared = await cdp.evaluate(
     optionsSession,

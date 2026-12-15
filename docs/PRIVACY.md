@@ -34,7 +34,7 @@ Web Media Saver 的目标是**媒体检测与下载全程在本机完成**。下
 | `wms:settings` | `chrome.storage.local` | `detectionEnabled` / `maxHeight` / `saveAs` / `folder` | 直到清空或卸载 |
 | `wms:media:v1` | `chrome.storage.session` | 每个标签页的页面标题/URL 与媒体条目（含媒体 URL、类型、大小、服务器文件名） | 浏览器关闭即清空；最多 20 个标签页 × 100 条；可在设置页清空 |
 | `wms:epoch:v1` | `chrome.storage.session` | 随机 UUID，用于在“清空数据”后丢弃旧的下载进度消息 | 浏览器关闭即清空 |
-| 下载任务 | Service Worker 内存 | 任务状态、进度、文件名 | Worker 休眠/重启可能丢失；不落盘 |
+| `wms:jobs:v1` | `chrome.storage.session` | 进行中/近期下载任务的状态、进度与文件名（用于在 Worker 休眠唤醒后保留取消与进度能力） | 浏览器关闭即清空；可在设置页清空 |
 | Blob | Offscreen 页面内存 | HLS 合并后的文件；DASH 视频/音频两轨及混流结果 | 保存完成或取消后回收；超长/多轨视频更易内存不足 |
 
 下载完成后，文件由 Chrome 下载系统管理；扩展不读取 Chrome 的下载历史，也不调用 `downloads.search`。
@@ -48,10 +48,10 @@ Web Media Saver 的目标是**媒体检测与下载全程在本机完成**。下
 | `downloads` | 保存用户点击的文件 | 不查询/遍历下载记录 |
 | `storage` | 本地设置与会话列表 | 不使用 `storage.sync` |
 | `offscreen` | 本地隐藏页面组装 HLS/DASH/Bilibili/YouTube HLS、混流音视频 | 不访问第三方服务；请求目标仍是页面已使用的媒体地址；混流库已打包在扩展内 |
-| `declarativeNetRequest` | 仅在 Bilibili 下载期间给 `upgcxcode`/`bilivideo` 媒体请求补 `Referer: https://www.bilibili.com/` | 不阻塞/重定向；会话规则只在任务期间存在，任务结束/取消后移除；不用于其他站点 |
-| `scripting` | 仅在 Bilibili 下载时在页面上下文执行一次性 `fetch` 读取 nav/playurl | 不读写 DOM、不常驻注入、不改页面；只允许 `api.bilibili.com` 的 nav/playurl 路径；不会导出页面数据 |
+| `declarativeNetRequest` | 在活跃下载期间，仅为扩展自身的媒体抓取请求（以及 Bilibili CDN 请求）临时补充源页面 `Referer` | 不阻塞/重定向，不影响普通网页浏览；会话规则在任务结束/取消后立即移除 |
+| `scripting` | 在打开弹窗或发起下载时只读获取 `<video>`/`<audio>` 的 HTTP(S) 地址与当前页面标题；并在 Bilibili 下载时执行一次性 `fetch` | 不常驻注入 content script、不修改网页、不导出 cookie 或表单内容 |
 
-没有 `tabs`、`cookies`、`history`、`webRequestBlocking` 权限；没有常驻 content script，因此不读取页面 DOM、不修改网页。`scripting` 仅用于 Bilibili 下载时的一次性页面上下文 `fetch`。
+没有 `tabs`、`cookies`、`history`、`webRequestBlocking` 权限；没有常驻 content script，不修改网页、不导出 cookie 或表单内容。`scripting` 仅在打开弹窗/发起下载时只读获取 `<video>`/`<audio>` 的 HTTP(S) 地址与页面标题，并在 Bilibili 下载时执行一次性页面上下文 `fetch`。
 
 ## 网络与 Cookie
 

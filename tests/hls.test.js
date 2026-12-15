@@ -57,18 +57,23 @@ test('parseMasterPlaylist resolves variants and metadata', () => {
 test('parseMasterPlaylist and pickAudioRendition expose alternate audio', () => {
   const text = `#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Audio Description",LANGUAGE="en",DEFAULT=YES,CHARACTERISTICS="public.accessibility.describes-video",URI="audio/desc.m3u8"
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Music",LANGUAGE="und",URI="audio/music.m3u8"
 #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,CODECS="vp09.00.10.08,opus",AUDIO="aud"
 video/index.m3u8
 `;
   const parsed = parseMasterPlaylist(text, 'https://cdn.example.com/master.m3u8');
-  assert.equal(parsed.media.length, 2);
+  assert.equal(parsed.media.length, 3);
   assert.equal(parsed.media[0].default, true);
-  assert.equal(parsed.media[1].uri, 'https://cdn.example.com/audio/music.m3u8');
+  assert.equal(parsed.media[2].uri, 'https://cdn.example.com/audio/music.m3u8');
   assert.equal(parsed.variants[0].audioGroup, 'aud');
   const rendition = pickAudioRendition(parsed.media, parsed.variants[0].audioGroup);
   assert.equal(rendition.name, 'Music');
   assert.equal(rendition.uri, 'https://cdn.example.com/audio/music.m3u8');
+  assert.equal(
+    variantKey(parsed.variants[0]),
+    '1920|1080|3000000|vp09.00.10.08,opus|ag=aud',
+  );
 });
 
 test('pickVariant keeps the highest real bitrate at the same resolution', () => {
@@ -201,4 +206,29 @@ test('parseIvHex pads short values and rejects malformed input', () => {
 test('parsers tolerate a UTF-8 BOM', () => {
   const playlist = parseMediaPlaylist(`\uFEFF${MEDIA}`, 'https://cdn.example.com/a.m3u8');
   assert.equal(playlist.segments.length, 2);
+});
+
+test('parseMediaPlaylist supports LL-HLS EXT-X-PART without duplicating published segments', () => {
+  const llhls = `#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-PART-INF:PART-TARGET=1.0
+#EXT-X-MAP:URI="init.mp4"
+#EXT-X-PART:DURATION=1.0,URI="seg0-p0.m4s"
+#EXT-X-PART:DURATION=1.0,URI="seg0-p1.m4s"
+#EXTINF:2.0,
+seg0.m4s
+#EXT-X-PART:DURATION=1.0,URI="seg1-p0.m4s"
+#EXT-X-PART:DURATION=1.0,URI="seg1-p1.m4s"
+`;
+  const playlist = parseMediaPlaylist(llhls, 'https://cdn.example.com/ll/index.m3u8');
+  assert.deepEqual(
+    playlist.segments.map((segment) => segment.url),
+    [
+      'https://cdn.example.com/ll/seg0.m4s',
+      'https://cdn.example.com/ll/seg1-p0.m4s',
+      'https://cdn.example.com/ll/seg1-p1.m4s',
+    ],
+  );
+  assert.equal(playlist.segments[1].isPart, true);
+  assert.equal(playlist.live, true);
 });

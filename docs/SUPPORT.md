@@ -38,6 +38,7 @@
 | MSE-only 播放器（SABR-only YouTube、Netflix 等） | ❌ 不支持 | 没有可直接下载的完整媒体清单/单一文件，常与 DRM 或自定义协议绑定 |
 | DRM：Widevine / PlayReady / FairPlay / SAMPLE-AES | 🚫 明确拒绝 | 不绕过访问控制，不抓屏，不提取密钥 |
 | `blob:` / MediaRecorder 生成流 | ❌ 不支持 | 数据在页面上下文内，扩展不注入脚本读取 |
+| 微信视频号分享链接（`weixin.qq.com/sph/...` / `channels.weixin.qq.com/finder-preview/...`） | ❌ 不支持 | 普通桌面浏览器打开仅返回静态封面图与扫码弹窗，不请求视频流与 `decodeKey`；且视频号客户端流前 128 KB 使用 Isaac64 XOR 加密，需在电脑版微信内配合本机抓包解密工具 |
 | 需要 `Referer` / 自定义请求头 / 特殊签名的站点 | ⚠️ 可能失败 | 扩展无法设置任意 Referer；可复制 URL 用其他工具 |
 | 需要登录且仅靠 cookie 的媒体 | ⚠️ 通常可用 | 下载请求携带该站点 cookie；不确定时可先用浏览器播放验证 |
 

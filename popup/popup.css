@@ -208,7 +208,27 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 220px;
+  overflow-y: auto;
   padding: 10px 12px 0;
+}
+
+.jobs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.btn-compact {
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 6px;
+  font-size: 11px;
 }
 
 .job-card {

@@ -18,7 +18,7 @@ import {
   sequenceToIv,
   variantKey,
 } from '../lib/hls.js';
-import { parseMpd, selectDashTracks } from '../lib/dash.js';
+import { parseMpd, parseSidxBox, selectDashTracks } from '../lib/dash.js';
 import {
   buildBilibiliPlayurlUrl,
   parseBilibiliPlayurl,
@@ -35,14 +35,20 @@ import {
   Input,
   Mp4OutputFormat,
   Output,
+  StreamTarget,
   WebMOutputFormat,
 } from '../vendor/mediabunny.min.mjs';
 
 const MAX_ACTIVE_JOBS = 2;
+const SEGMENT_CONCURRENCY = 4;
+const OPFS_MUX_THRESHOLD_BYTES = 32 * 1024 * 1024;
+const OPFS_PREFIX = 'wms-mux-';
 const ACTIVE_STATES = new Set(['resolving', 'downloading', 'saving']);
 
 /** @type {Map<string, object>} */
 const jobs = new Map();
+
+void cleanupStaleOpfsFiles();
 
 function sendToBackground(message) {
   chrome.runtime.sendMessage({ target: TARGET.BACKGROUND, ...message }).catch(() => {});
@@ -91,9 +97,13 @@ async function startJob(message) {
     bytes: 0,
     percent: 0,
     blobUrl: '',
+    opfsName: '',
     qualityId: Number(message.qualityId) || 0,
     variantKey: typeof message.variantKey === 'string' ? message.variantKey : '',
+    representationId:
+      typeof message.representationId === 'string' ? message.representationId : '',
     pageUrl: typeof item.pageUrl === 'string' ? item.pageUrl : '',
+    registeredHosts: new Set(),
     companionAudio:
       item.companionAudio &&
       typeof item.companionAudio.url === 'string' &&
@@ -102,6 +112,7 @@ async function startJob(message) {
         : null,
     canceled: false,
     controller: new AbortController(),
+    limiter: createAdaptiveLimiter(),
     createdAt: Date.now(),
     lastProgressAt: 0,
   };
@@ -121,7 +132,7 @@ async function runJob(job, requestedSettings) {
   let master = null;
 
   for (let depth = 0; depth < 3; depth += 1) {
-    const response = await fetchText(playlistUrl, job.controller.signal);
+    const response = await fetchText(playlistUrl, job.controller.signal, job);
     text = response.text;
     playlistUrl = response.url;
 
@@ -178,7 +189,7 @@ async function runJob(job, requestedSettings) {
   if (master && variant) {
     audioRendition = pickAudioRendition(master.media, variant.audioGroup);
     if (audioRendition?.uri) {
-      const audioResponse = await fetchText(audioRendition.uri, job.controller.signal);
+      const audioResponse = await fetchText(audioRendition.uri, job.controller.signal, job);
       if (!isMediaPlaylist(audioResponse.text)) {
         throw new Error('The HLS audio rendition is not a media playlist.');
       }
@@ -209,6 +220,7 @@ async function runJob(job, requestedSettings) {
     pageTitle: job.pageTitle,
     serverFilename: job.serverFilename,
     url: job.url,
+    pageUrl: job.pageUrl,
   });
   const quality =
     variant?.width && variant?.height
@@ -268,78 +280,107 @@ async function runJob(job, requestedSettings) {
   job.name = filename;
   job.percent = 100;
   const blobUrl = URL.createObjectURL(result.blob);
+  const outputSize = result.blob.size;
+  const outputMime = result.mime;
+  result = null;
   job.blobUrl = blobUrl;
 
-  await sendComplete({
-    type: MSG.COMPLETE,
-    epoch: job.epoch,
-    kind: job.kind,
-    jobId: job.id,
-    itemId: job.itemId,
-    tabId: job.tabId,
-    name: filename,
-    filename,
-    blobUrl,
-    size: result.blob.size,
-    mime: result.mime,
-    live: playlist.live,
-    variant: variant
-      ? {
-          width: variant.width,
-          height: variant.height,
-          bandwidth: variant.bandwidth,
-          codecs: variant.codecs,
-        }
-      : null,
-  });
+  await sendComplete(
+    {
+      type: MSG.COMPLETE,
+      epoch: job.epoch,
+      kind: job.kind,
+      jobId: job.id,
+      itemId: job.itemId,
+      tabId: job.tabId,
+      name: filename,
+      filename,
+      blobUrl,
+      size: outputSize,
+      mime: outputMime,
+      live: playlist.live,
+      variant: variant
+        ? {
+            width: variant.width,
+            height: variant.height,
+            bandwidth: variant.bandwidth,
+            codecs: variant.codecs,
+          }
+        : null,
+    },
+    job.controller.signal,
+  );
 }
 
 async function downloadHlsMedia(job, playlist, role, keyCache) {
-  const chunks = [];
-  let bytes = 0;
-  let currentMapKey = null;
-
-  for (const segment of playlist.segments) {
-    throwIfAborted(job);
-    if (segment.map) {
-      const mapIdentity = `${segment.map.url}|${
-        segment.map.byterange
-          ? `${segment.map.byterange.offset}:${segment.map.byterange.length}`
-          : '-'
-      }`;
-      if (mapIdentity !== currentMapKey) {
-        const init = await fetchResource(
-          job,
-          {
-            url: segment.map.url,
-            byterange: segment.map.byterange,
-            key: segment.map.key || segment.key,
-            sequence: null,
-          },
-          keyCache,
-        );
-        chunks.push(init);
-        bytes += init.byteLength;
-        currentMapKey = mapIdentity;
-      }
+  const mapCache = new Map();
+  const getMapSegment = (map) => {
+    const identity = `${map.url}|${
+      map.byterange ? `${map.byterange.offset}:${map.byterange.length}` : '-'
+    }`;
+    if (!mapCache.has(identity)) {
+      const promise = fetchResource(
+        job,
+        {
+          url: map.url,
+          byterange: map.byterange,
+          key: map.key,
+          sequence: null,
+        },
+        keyCache,
+      ).catch((error) => {
+        mapCache.delete(identity);
+        throw error;
+      });
+      mapCache.set(identity, promise);
     }
+    return { identity, promise: mapCache.get(identity) };
+  };
 
-    const data = await fetchResource(job, segment, keyCache);
-    chunks.push(data);
-    bytes += data.byteLength;
-    job.done += 1;
-    job.bytes += data.byteLength;
-    job.percent = job.total ? Math.floor((job.done / job.total) * 100) : 0;
-    sendProgress(
-      job,
-      'downloading',
-      `Downloading ${role} ${job.done}/${job.total}`,
-      false,
-      false,
-    );
-  }
+  let segmentResults = await mapWithConcurrency(
+    playlist.segments,
+    SEGMENT_CONCURRENCY,
+    async (segment) => {
+      throwIfAborted(job);
+      let mapInfo = null;
+      if (segment.map) {
+        const entry = getMapSegment({
+          url: segment.map.url,
+          byterange: segment.map.byterange,
+          key: segment.map.key || segment.key,
+        });
+        mapInfo = { identity: entry.identity, bytes: await entry.promise };
+      }
+      const data = await fetchResource(job, segment, keyCache);
+      job.done += 1;
+      job.bytes += data.byteLength;
+      job.percent = job.total ? Math.floor((job.done / job.total) * 100) : 0;
+      sendProgress(
+        job,
+        'downloading',
+        `Downloading ${role} ${job.done}/${job.total}`,
+        false,
+        false,
+      );
+      return { mapInfo, data };
+    },
+    job.controller.signal,
+    job.limiter,
+  );
 
   throwIfAborted(job);
+  const chunks = [];
+  let currentMapKey = null;
+  for (const item of segmentResults) {
+    if (item.mapInfo && item.mapInfo.identity !== currentMapKey) {
+      chunks.push(item.mapInfo.bytes);
+      currentMapKey = item.mapInfo.identity;
+    }
+    chunks.push(item.data);
+  }
+  segmentResults.length = 0;
+  segmentResults = null;
+
   let type;
   if (role === 'audio') {
     type = playlist.hasMap
@@ -354,6 +395,8 @@ async function downloadHlsMedia(job, playlist, role, keyCache) {
     return new Blob(chunks, { type });
   } catch {
     throw new Error('Could not assemble the file in memory. Try a shorter video.');
+  } finally {
+    chunks.length = 0;
   }
 }
 
@@ -361,6 +404,7 @@ async function fetchCompanionAudio(job) {
   if (!job.companionAudio) return null;
   const url = job.companionAudio.url;
   throwIfAborted(job);
+  await ensureJobReferer(job, url);
   sendProgress(job, 'downloading', 'Downloading separate audio track', true, true);
   const response = await fetchWithRetry(
     url,
@@ -371,11 +415,13 @@ async function fetchCompanionAudio(job) {
     },
     2,
   );
-  const data = await response.arrayBuffer();
+  const data = await readResponseBytes(response, job, (delta) => {
+    job.bytes += delta;
+    sendProgress(job, 'downloading', 'Downloading separate audio track', false, false);
+  });
   throwIfAborted(job);
   if (!data.byteLength) throw new Error('The separate audio track was empty.');
   job.done += 1;
-  job.bytes += data.byteLength;
   job.percent = job.total ? Math.floor((job.done / job.total) * 100) : 0;
   sendProgress(job, 'downloading', 'Downloaded separate audio track', false, true);
   return new Blob([data], {
@@ -386,9 +432,13 @@ async function fetchCompanionAudio(job) {
 async function runDashJob(job, requestedSettings) {
   sendProgress(job, 'resolving', 'Reading DASH manifest', true, true);
 
-  const manifest = await fetchText(job.url, job.controller.signal);
+  const manifest = await fetchText(job.url, job.controller.signal, job);
   const mpd = parseMpd(manifest.text, manifest.url);
-  const selection = selectDashTracks(mpd, Number(requestedSettings.maxHeight) || 0);
+  const selection = selectDashTracks(
+    mpd,
+    Number(requestedSettings.maxHeight) || 0,
+    job.representationId,
+  );
   if (selection.warnings.length) {
     sendProgress(job, 'resolving', selection.warnings.join(' '), true, true);
   }
@@ -397,6 +447,10 @@ async function runDashJob(job, requestedSettings) {
   if (selection.video) tracks.push({ role: 'video', representation: selection.video });
   if (selection.audio) tracks.push({ role: 'audio', representation: selection.audio });
   if (!tracks.length) throw new Error('The DASH manifest has no downloadable tracks.');
+
+  for (const track of tracks) {
+    await expandDashSegmentBase(job, track.representation);
+  }
 
   const totalSegments =
     tracks.reduce(
@@ -473,7 +527,12 @@ async function runDashJob(job, requestedSettings) {
     mime = isTs ? 'video/mp2t' : 'audio/mp4';
   }
 
-  const base = suggestBaseName({ pageTitle: job.pageTitle, url: job.url });
+  const base = suggestBaseName({
+    pageTitle: job.pageTitle,
+    serverFilename: job.serverFilename,
+    url: job.url,
+    pageUrl: job.pageUrl,
+  });
   const quality = selection.video
     ? selection.video.width && selection.video.height
       ? `-${selection.video.width}x${selection.video.height}`
@@ -491,37 +550,56 @@ async function runDashJob(job, requestedSettings) {
   sendProgress(job, 'saving', 'Assembling file', true, true);
 
   const blobUrl = URL.createObjectURL(outputBlob);
+  const outputSize = outputBlob.size;
+  outputBlob = null;
   job.blobUrl = blobUrl;
-  await sendComplete({
-    type: MSG.COMPLETE,
-    epoch: job.epoch,
-    kind: job.kind,
-    jobId: job.id,
-    itemId: job.itemId,
-    tabId: job.tabId,
-    name: filename,
-    filename,
-    blobUrl,
-    size: outputBlob.size,
-    mime,
-    dash: true,
-  });
+  await sendComplete(
+    {
+      type: MSG.COMPLETE,
+      epoch: job.epoch,
+      kind: job.kind,
+      jobId: job.id,
+      itemId: job.itemId,
+      tabId: job.tabId,
+      name: filename,
+      filename,
+      blobUrl,
+      size: outputSize,
+      mime,
+      dash: true,
+    },
+    job.controller.signal,
+  );
 }
 
 async function downloadDashTrack(job, representation, role) {
   const chunks = [];
-  const fetchOne = async (resource) => {
+  const fetchOne = async (resource, singleStream = false) => {
     throwIfAborted(job);
     if (!isHttpUrl(resource.url)) {
       throw new Error('The DASH manifest references a non-HTTP(S) media URL.');
     }
+    let streamed = 0;
+    let expected = 0;
     const data = await fetchResource(
       job,
       { url: resource.url, byterange: resource.range },
       new Map(),
+      singleStream
+        ? (delta, contentLength) => {
+            if (contentLength && !expected) expected = contentLength;
+            streamed += delta;
+            job.bytes += delta;
+            if (expected > 0) {
+              job.percent = Math.min(99, Math.floor((streamed / expected) * 100));
+              sendProgress(job, 'downloading', `Downloading ${role}`, false, false);
+            } else {
+              sendProgress(job, 'downloading', `Downloading ${role}`, true, false);
+            }
+          }
+        : null,
     );
-    chunks.push(data);
-    job.bytes += data.byteLength;
+    if (!singleStream) job.bytes += data.byteLength;
     job.done += 1;
     job.percent = job.total ? Math.floor((job.done / job.total) * 100) : 0;
     sendProgress(
@@ -531,14 +609,30 @@ async function downloadDashTrack(job, representation, role) {
       false,
       false,
     );
+    return data;
   };
 
-  if (representation.initialization) await fetchOne(representation.initialization);
-  for (const segment of representation.segments) await fetchOne(segment);
+  if (representation.initialization) {
+    chunks.push(await fetchOne(representation.initialization, false));
+  }
+  const singleStream = representation.segments.length === 1 && !representation.initialization;
+  const segmentData = await mapWithConcurrency(
+    representation.segments,
+    SEGMENT_CONCURRENCY,
+    (segment) => fetchOne(segment, singleStream),
+    job.controller.signal,
+    job.limiter,
+  );
+  for (const data of segmentData) chunks.push(data);
+  segmentData.length = 0;
 
   const type =
     representation.mimeType || (role === 'audio' ? 'audio/mp4' : 'video/mp4');
-  return new Blob(chunks, { type });
+  try {
+    return new Blob(chunks, { type });
+  } finally {
+    chunks.length = 0;
+  }
 }
 
 function preferredContainer(...values) {
@@ -550,23 +644,65 @@ function preferredContainer(...values) {
   return 'mp4';
 }
 
+async function expandDashSegmentBase(job, representation) {
+  if (
+    !representation ||
+    representation.segmentType !== 'base' ||
+    !representation.indexRange ||
+    representation.segments.length !== 1
+  ) {
+    return;
+  }
+  try {
+    const baseUrl = representation.segments[0].url;
+    const sidxBytes = await fetchResource(
+      job,
+      { url: baseUrl, byterange: representation.indexRange },
+      new Map(),
+    );
+    const indexEnd =
+      representation.indexRange.offset + representation.indexRange.length;
+    const ranges = parseSidxBox(sidxBytes, indexEnd);
+    if (!ranges || !ranges.length || ranges.length > 20_000) return;
+
+    if (!representation.initialization && representation.indexRange.offset > 0) {
+      representation.initialization = {
+        url: baseUrl,
+        range: { offset: 0, length: representation.indexRange.offset },
+      };
+    }
+    representation.segments = ranges.map((range) => ({ url: baseUrl, range }));
+  } catch (error) {
+    if (job.controller.signal.aborted || error?.name === 'AbortError') throw error;
+    // Keep single-file fallback when the server does not serve an ordinary sidx box.
+  }
+}
+
 async function muxMedia(job, videoBlob, audioBlob, container = 'mp4') {
   let output = null;
+  let videoInput = null;
+  let audioInput = null;
+  let opfsTarget = null;
+  const parts = [];
   try {
     const webm = container === 'webm';
-    const videoInput = videoBlob
+    videoInput = videoBlob
       ? new Input({ source: new BlobSource(videoBlob), formats: ALL_FORMATS })
       : null;
-    const audioInput = audioBlob
+    audioInput = audioBlob
       ? new Input({ source: new BlobSource(audioBlob), formats: ALL_FORMATS })
       : null;
     if (!videoInput && !audioInput) throw new Error('There are no tracks to mux.');
 
+    const totalInputBytes = (videoBlob?.size || 0) + (audioBlob?.size || 0);
+    if (totalInputBytes >= OPFS_MUX_THRESHOLD_BYTES) {
+      opfsTarget = await createOpfsMuxTarget(job.id, webm ? '.webm' : '.mp4');
+    }
+
     output = new Output({
       format: webm ? new WebMOutputFormat() : new Mp4OutputFormat(),
-      target: new BufferTarget(),
+      target: opfsTarget ? opfsTarget.target : new BufferTarget(),
     });
-    const parts = [];
     if (videoInput) {
       parts.push(
         await Conversion.init({
@@ -600,11 +736,11 @@ async function muxMedia(job, videoBlob, audioBlob, container = 'mp4') {
     }
 
     await output.start();
-    for (let until = 1; until <= 200_000; until += 1) {
+    for (let until = 10; until <= 2_000_000; until += 10) {
       throwIfAborted(job);
       await Promise.all(parts.map((part) => part.execute({ until })));
       if (parts.every((part) => part.state === 'done')) break;
-      if (until % 10 === 0) {
+      if (until % 20 === 0) {
         sendProgress(
           job,
           'saving',
@@ -613,9 +749,18 @@ async function muxMedia(job, videoBlob, audioBlob, container = 'mp4') {
           true,
         );
       }
-      if (until === 200_000) throw new Error('Local muxing did not finish.');
+      if (until >= 2_000_000) throw new Error('Local muxing did not finish.');
     }
     await output.finalize();
+    if (opfsTarget) {
+      const file = await opfsTarget.handle.getFile();
+      job.opfsName = opfsTarget.name;
+      return {
+        blob: file,
+        extension: webm ? '.webm' : '.mp4',
+        mime: webm ? 'video/webm' : 'video/mp4',
+      };
+    }
     return {
       blob: new Blob([output.target.buffer], {
         type: webm ? 'video/webm' : 'video/mp4',
@@ -624,10 +769,70 @@ async function muxMedia(job, videoBlob, audioBlob, container = 'mp4') {
       mime: webm ? 'video/webm' : 'video/mp4',
     };
   } catch (error) {
+    for (const part of parts) {
+      if (part && typeof part.cancel === 'function') {
+        await part.cancel().catch(() => {});
+      }
+    }
     if (output && typeof output.cancel === 'function') {
       await output.cancel().catch(() => {});
     }
+    if (opfsTarget) {
+      await opfsTarget.abort().catch(() => {});
+      job.opfsName = '';
+    }
     throw error;
+  } finally {
+    videoInput?.dispose?.();
+    audioInput?.dispose?.();
+  }
+}
+
+async function createOpfsMuxTarget(jobId, extension) {
+  if (typeof StreamTarget !== 'function' || !navigator.storage?.getDirectory) {
+    return null;
+  }
+  try {
+    const root = await navigator.storage.getDirectory();
+    const name = `${OPFS_PREFIX}${jobId}${extension}`;
+    const handle = await root.getFileHandle(name, { create: true });
+    const writable = await handle.createWritable();
+    const target = new StreamTarget(writable, { chunked: true });
+    return {
+      name,
+      handle,
+      target,
+      async abort() {
+        await writable.abort().catch(() => {});
+        await root.removeEntry(name).catch(() => {});
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function cleanupOpfsFile(name) {
+  if (!name || !navigator.storage?.getDirectory) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(name);
+  } catch {
+    // Ignore missing/closed OPFS entries.
+  }
+}
+
+async function cleanupStaleOpfsFiles() {
+  if (!navigator.storage?.getDirectory) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    for await (const [name] of root.entries()) {
+      if (name.startsWith(OPFS_PREFIX)) {
+        await root.removeEntry(name).catch(() => {});
+      }
+    }
+  } catch {
+    // OPFS may be unavailable in restricted contexts.
   }
 }
 
@@ -656,6 +861,7 @@ async function fetchBilibiliJson(job, url) {
     }
     if (page?.error) pageError = new Error(page.error);
   } catch (error) {
+    if (job.controller.signal.aborted || error?.name === 'AbortError') throw error;
     pageError = error;
   }
 
@@ -770,22 +976,23 @@ async function runBilibiliJob(job, requestedSettings) {
 
   job.total = selection.audio ? 2 : 1;
   job.done = 0;
+  job.bytes = 0;
+  job.expectedBytes = 0;
   job.state = 'downloading';
-  job.phase = `Downloading Bilibili video (${qualityLabel}${qualityHint})`;
-  sendProgress(job, 'downloading', job.phase, false, true);
-
-  // Video and audio are independent; fetch them in parallel to cut wall time.
-  job.total = selection.audio ? 2 : 1;
-  job.done = 0;
   job.phase = selection.audio
-    ? 'Downloading Bilibili video + audio (parallel)'
-    : 'Downloading Bilibili video';
-  sendProgress(job, 'downloading', job.phase, false, true);
+    ? `Downloading Bilibili (${qualityLabel}${qualityHint}) · video + audio`
+    : `Downloading Bilibili (${qualityLabel}${qualityHint})`;
+  sendProgress(job, 'downloading', job.phase, true, true);
 
   const trackPromises = [
     fetchBilibiliTrack(job, selection.video, 'video').then((data) => {
       job.done += 1;
-      job.percent = Math.round((job.done / job.total) * 100);
+      job.percent =
+        job.done >= job.total
+          ? 100
+          : job.expectedBytes
+            ? Math.min(99, Math.floor((job.bytes / job.expectedBytes) * 100))
+            : Math.round((job.done / job.total) * 100);
       sendProgress(job, 'downloading', 'Downloaded Bilibili video', false, true);
       return data;
     }),
@@ -794,31 +1001,41 @@ async function runBilibiliJob(job, requestedSettings) {
     trackPromises.push(
       fetchBilibiliTrack(job, selection.audio, 'audio').then((data) => {
         job.done += 1;
-        job.percent = Math.round((job.done / job.total) * 100);
+        job.percent =
+          job.done >= job.total
+            ? 100
+            : job.expectedBytes
+              ? Math.min(99, Math.floor((job.bytes / job.expectedBytes) * 100))
+              : Math.round((job.done / job.total) * 100);
         sendProgress(job, 'downloading', 'Downloaded Bilibili audio', false, true);
         return data;
       }),
     );
   }
-  const [videoData, audioData] = await Promise.all(trackPromises);
+  let [videoData, audioData] = await Promise.all(trackPromises);
   throwIfAborted(job);
 
-  const videoBlob = new Blob([videoData], {
+  let videoBlob = new Blob([videoData], {
     type: selection.video.mimeType || 'video/mp4',
   });
+  videoData = null;
   let outputBlob;
   let extension;
   let mime;
   if (audioData) {
-    const audioBlob = new Blob([audioData], {
+    let audioBlob = new Blob([audioData], {
       type: selection.audio.mimeType || 'audio/mp4',
     });
+    audioData = null;
     sendProgress(job, 'saving', 'Muxing Bilibili video + audio locally', true, true);
     outputBlob = await muxDashTracks(job, videoBlob, audioBlob);
+    videoBlob = null;
+    audioBlob = null;
     extension = '.mp4';
     mime = 'video/mp4';
   } else {
     outputBlob = videoBlob;
+    videoBlob = null;
     extension = '.mp4';
     mime = 'video/mp4';
   }
@@ -838,6 +1055,8 @@ async function fetchBilibiliTrack(job, track, role) {
   let lastError = null;
   for (const url of urls) {
     throwIfAborted(job);
+    let trackBytes = 0;
+    let countedExpected = 0;
     try {
       const response = await fetchWithRetry(
         url,
@@ -848,12 +1067,31 @@ async function fetchBilibiliTrack(job, track, role) {
         },
         2,
       );
-      const data = new Uint8Array(await response.arrayBuffer());
+      const lengthHeader = Number(response.headers.get('content-length'));
+      if (
+        Number.isFinite(lengthHeader) &&
+        lengthHeader > 0 &&
+        !response.headers.get('content-encoding')
+      ) {
+        countedExpected = Math.trunc(lengthHeader);
+        job.expectedBytes = (job.expectedBytes || 0) + countedExpected;
+      }
+      const data = await readResponseBytes(response, job, (delta) => {
+        trackBytes += delta;
+        job.bytes += delta;
+        if (job.expectedBytes > 0) {
+          job.percent = Math.min(99, Math.floor((job.bytes / job.expectedBytes) * 100));
+          sendProgress(job, 'downloading', job.phase, false, false);
+        } else {
+          sendProgress(job, 'downloading', job.phase, true, false);
+        }
+      });
       throwIfAborted(job);
       if (!data.byteLength) throw new Error('Bilibili media response was empty.');
-      job.bytes += data.byteLength;
       return data;
     } catch (error) {
+      if (trackBytes) job.bytes = Math.max(0, job.bytes - trackBytes);
+      if (countedExpected) job.expectedBytes = Math.max(0, (job.expectedBytes || 0) - countedExpected);
       if (job.controller.signal.aborted) throw error;
       lastError = error;
     }
@@ -863,7 +1101,11 @@ async function fetchBilibiliTrack(job, track, role) {
 
 async function finishBilibili(job, blob, extension, mime, suffix) {
   throwIfAborted(job);
-  const base = suggestBaseName({ pageTitle: job.pageTitle, url: job.url });
+  const base = suggestBaseName({
+    pageTitle: job.pageTitle,
+    url: job.url,
+    pageUrl: job.pageUrl,
+  });
   const filename = `${sanitizeFilename(`${base}${suffix}`, 'media', 100)}${extension}`;
   job.name = filename;
   job.percent = 100;
@@ -872,62 +1114,241 @@ async function finishBilibili(job, blob, extension, mime, suffix) {
   sendProgress(job, 'saving', 'Assembling file', true, true);
 
   const blobUrl = URL.createObjectURL(blob);
+  const size = blob.size;
+  blob = null;
   job.blobUrl = blobUrl;
-  await sendComplete({
-    type: MSG.COMPLETE,
-    epoch: job.epoch,
-    kind: 'bilibili',
-    jobId: job.id,
-    itemId: job.itemId,
-    tabId: job.tabId,
-    name: filename,
-    filename,
-    blobUrl,
-    size: blob.size,
-    mime,
-    bilibili: true,
-  });
+  await sendComplete(
+    {
+      type: MSG.COMPLETE,
+      epoch: job.epoch,
+      kind: 'bilibili',
+      jobId: job.id,
+      itemId: job.itemId,
+      tabId: job.tabId,
+      name: filename,
+      filename,
+      blobUrl,
+      size,
+      mime,
+      bilibili: true,
+    },
+    job.controller.signal,
+  );
 }
 
-async function sendComplete(message) {  let lastError = null;
+async function sendComplete(message, signal) {
+  let lastError = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (signal?.aborted) throw abortError();
     try {
       const response = await sendAndWait(message);
       if (!response || response.ok !== false) return;
       throw new Error(response.error || 'The browser could not save the file.');
     } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') throw abortError();
       lastError = error;
-      await delay(500, null);
+      await delay(500, signal);
     }
   }
   throw lastError || new Error('The browser could not save the file.');
 }
 
-async function fetchText(url, signal) {
-  const response = await fetchWithRetry(url, {
-    credentials: 'include',
-    cache: 'no-store',
-    signal,
+async function mapWithConcurrency(items, concurrency, worker, signal, limiter = null) {
+  if (!items.length) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (signal?.aborted) throw abortError();
+      if (limiter) await limiter.acquire(signal);
+      try {
+        if (nextIndex >= items.length) break;
+        const current = nextIndex;
+        nextIndex += 1;
+        results[current] = await worker(items[current], current);
+      } finally {
+        if (limiter) limiter.release();
+      }
+    }
   });
+  await Promise.all(workers);
+  return results;
+}
+
+function createAdaptiveLimiter(
+  initial = SEGMENT_CONCURRENCY,
+  min = 1,
+  max = SEGMENT_CONCURRENCY,
+) {
+  let limit = initial;
+  let active = 0;
+  let successStreak = 0;
+  let cooldownUntil = 0;
+  const waiters = [];
+
+  const pump = () => {
+    while (active < limit && waiters.length) {
+      const next = waiters.shift();
+      active += 1;
+      next();
+    }
+  };
+
+  return {
+    async acquire(signal) {
+      if (signal?.aborted) throw abortError();
+      if (active >= limit) {
+        await new Promise((resolve, reject) => {
+          const onAbort = () => {
+            const index = waiters.indexOf(grant);
+            if (index >= 0) waiters.splice(index, 1);
+            reject(abortError());
+          };
+          const grant = () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          };
+          signal?.addEventListener('abort', onAbort, { once: true });
+          waiters.push(grant);
+        });
+      } else {
+        active += 1;
+      }
+      const waitMs = cooldownUntil - Date.now();
+      if (waitMs > 0) {
+        try {
+          await delay(waitMs, signal);
+        } catch (error) {
+          active = Math.max(0, active - 1);
+          pump();
+          throw error;
+        }
+      }
+    },
+    release() {
+      active = Math.max(0, active - 1);
+      pump();
+    },
+    onThrottle(retryAfterMs = 0) {
+      successStreak = 0;
+      limit = Math.max(min, Math.floor(limit / 2));
+      const cooldown = Math.min(15_000, Math.max(600, retryAfterMs));
+      cooldownUntil = Math.max(cooldownUntil, Date.now() + cooldown);
+    },
+    onSuccess() {
+      successStreak += 1;
+      if (limit < max && successStreak >= 8) {
+        limit += 1;
+        successStreak = 0;
+        pump();
+      }
+    },
+    cooldownRemaining() {
+      return Math.max(0, cooldownUntil - Date.now());
+    },
+  };
+}
+
+async function readResponseBytes(response, job, onDeltaBytes) {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const data = new Uint8Array(await response.arrayBuffer());
+    if (data.byteLength && onDeltaBytes) onDeltaBytes(data.byteLength);
+    return data;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      throwIfAborted(job);
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength) {
+        chunks.push(value);
+        total += value.byteLength;
+        if (onDeltaBytes) onDeltaBytes(value.byteLength);
+      }
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  }
+  if (chunks.length === 1) return chunks[0];
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  chunks.length = 0;
+  return merged;
+}
+
+async function ensureJobReferer(job, url) {
+  if (!job || (job.kind !== 'hls' && job.kind !== 'dash')) return;
+  if (!job.pageUrl || !isHttpUrl(url)) return;
+  let host;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return;
+  }
+  if (!host || job.registeredHosts.has(host)) return;
+  job.registeredHosts.add(host);
+  await sendAndWait({
+    type: MSG.REGISTER_REFERER_HOST,
+    epoch: job.epoch,
+    jobId: job.id,
+    url,
+    pageUrl: job.pageUrl,
+  }).catch(() => {});
+}
+
+async function fetchText(url, signal, job = null) {
+  if (job) await ensureJobReferer(job, url);
+  const response = await fetchWithRetry(
+    url,
+    {
+      credentials: 'include',
+      cache: 'no-store',
+      signal,
+    },
+    3,
+    job?.limiter || null,
+  );
   const text = (await response.text()).replace(/^\uFEFF/, '');
   return { text, url: response.url || url };
 }
 
-async function fetchResource(job, resource, keyCache) {
+async function fetchResource(job, resource, keyCache, onDeltaBytes = null) {
+  await ensureJobReferer(job, resource.url);
   const headers = {};
   if (resource.byterange) {
     const { offset, length } = resource.byterange;
     headers.Range = `bytes=${offset}-${offset + length - 1}`;
   }
 
-  const response = await fetchWithRetry(resource.url, {
-    credentials: 'include',
-    cache: 'no-store',
-    headers,
-    signal: job.controller.signal,
-  });
+  const response = await fetchWithRetry(
+    resource.url,
+    {
+      credentials: 'include',
+      cache: 'no-store',
+      headers,
+      signal: job.controller.signal,
+    },
+    3,
+    job.limiter,
+  );
 
-  let data = new Uint8Array(await response.arrayBuffer());
+  const rawLength = Number(response.headers.get('content-length'));
+  const expectedLength =
+    Number.isFinite(rawLength) && rawLength > 0 && !response.headers.get('content-encoding')
+      ? Math.trunc(rawLength)
+      : 0;
+  let data = onDeltaBytes
+    ? await readResponseBytes(response, job, (delta) => onDeltaBytes(delta, expectedLength))
+    : new Uint8Array(await response.arrayBuffer());
   if (resource.byterange) data = applyByteRange(data, response, resource.byterange);
   if (resource.key) data = await decryptResource(data, resource, job, keyCache);
   return data;
@@ -960,7 +1381,8 @@ async function decryptResource(data, resource, job, keyCache) {
   }
   if (!key.uri) throw new Error('The HLS playlist did not provide a key URI.');
 
-  const keyBytes = await getKeyBytes(key.uri, job.controller.signal, keyCache);
+  await ensureJobReferer(job, key.uri);
+  const cryptoKey = await getCryptoKey(key.uri, job.controller.signal, keyCache, job.limiter);
   let iv;
   if (key.ivHex) {
     iv = parseIvHex(key.ivHex);
@@ -972,13 +1394,6 @@ async function decryptResource(data, resource, job, keyCache) {
   }
 
   try {
-    const cryptoKey = await crypto.subtle.importKey(
-      'raw',
-      keyBytes,
-      { name: 'AES-CBC' },
-      false,
-      ['decrypt'],
-    );
     const plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, cryptoKey, data);
     return new Uint8Array(plain);
   } catch {
@@ -986,20 +1401,31 @@ async function decryptResource(data, resource, job, keyCache) {
   }
 }
 
-async function getKeyBytes(uri, signal, cache) {
+async function getCryptoKey(uri, signal, cache, limiter = null) {
   if (cache.has(uri)) return cache.get(uri);
 
   const promise = (async () => {
-    const response = await fetchWithRetry(uri, {
-      credentials: 'include',
-      cache: 'no-store',
-      signal,
-    });
+    const response = await fetchWithRetry(
+      uri,
+      {
+        credentials: 'include',
+        cache: 'no-store',
+        signal,
+      },
+      3,
+      limiter,
+    );
     const bytes = new Uint8Array(await response.arrayBuffer());
     if (bytes.byteLength !== 16) {
       throw new Error('An HLS AES-128 key must be exactly 16 bytes.');
     }
-    return bytes;
+    return crypto.subtle.importKey(
+      'raw',
+      bytes,
+      { name: 'AES-CBC' },
+      false,
+      ['decrypt'],
+    );
   })();
 
   cache.set(uri, promise);
@@ -1011,11 +1437,32 @@ async function getKeyBytes(uri, signal, cache) {
   }
 }
 
-async function fetchWithRetry(url, init, attempts = 3) {
+function parseRetryAfter(value) {
+  if (!value) return 0;
+  const trimmed = String(value).trim();
+  if (/^\d+$/.test(trimmed)) {
+    return Math.min(15_000, Number(trimmed) * 1000);
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isFinite(timestamp)) {
+    return Math.min(15_000, Math.max(0, timestamp - Date.now()));
+  }
+  return 0;
+}
+
+function jitteredDelay(baseMs) {
+  return Math.round(baseMs * (0.75 + Math.random() * 0.5));
+}
+
+async function fetchWithRetry(url, init, attempts = 3, limiter = null) {
   if (!isHttpUrl(url)) throw new Error('Unsupported media URL scheme.');
   let lastError = null;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (init.signal?.aborted) throw abortError();
+    const sharedCooldown = limiter?.cooldownRemaining?.() || 0;
+    if (sharedCooldown > 0) {
+      await delay(sharedCooldown, init.signal);
+    }
 
     let response;
     try {
@@ -1023,11 +1470,14 @@ async function fetchWithRetry(url, init, attempts = 3) {
     } catch (error) {
       if (error?.name === 'AbortError') throw error;
       lastError = new Error(`Network request failed: ${error?.message || error}`);
-      await delay(400 * (attempt + 1), init.signal);
+      await delay(jitteredDelay(400 * (attempt + 1)), init.signal);
       continue;
     }
 
-    if (response.ok) return response;
+    if (response.ok) {
+      limiter?.onSuccess?.();
+      return response;
+    }
     // CDNs (notably YouTube's) can return a transient 403 under load. Retry
     // it like 429/5xx; a genuinely expired URL still fails after the attempts.
     if (
@@ -1037,7 +1487,10 @@ async function fetchWithRetry(url, init, attempts = 3) {
       response.status >= 500
     ) {
       lastError = new Error(`HTTP ${response.status}`);
-      await delay(500 * (attempt + 1), init.signal);
+      const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+      limiter?.onThrottle?.(retryAfterMs);
+      const waitMs = Math.max(retryAfterMs, jitteredDelay(500 * (attempt + 1)));
+      await delay(Math.min(15_000, waitMs), init.signal);
       continue;
     }
     throw new Error(`HTTP ${response.status}`);
@@ -1077,6 +1530,10 @@ function finishError(job, error) {
   if (job.blobUrl) {
     URL.revokeObjectURL(job.blobUrl);
     job.blobUrl = '';
+  }
+  if (job.opfsName) {
+    void cleanupOpfsFile(job.opfsName);
+    job.opfsName = '';
   }
   job.state = canceled ? 'canceled' : 'error';
   sendToBackground({
@@ -1247,10 +1704,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (job.blobUrl) {
           URL.revokeObjectURL(job.blobUrl);
           job.blobUrl = '';
+          if (job.opfsName) {
+            void cleanupOpfsFile(job.opfsName);
+            job.opfsName = '';
+          }
           jobs.delete(job.id);
         }
       }
-      sendResponse({ ok: true });
+      sendResponse({ ok: true, hadJob: Boolean(job) });
       return false;
     }
 
@@ -1262,6 +1723,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           URL.revokeObjectURL(job.blobUrl);
           job.blobUrl = '';
         }
+        if (job.opfsName) {
+          void cleanupOpfsFile(job.opfsName);
+          job.opfsName = '';
+        }
       }
       jobs.clear();
       sendResponse({ ok: true });
@@ -1271,18 +1736,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (isExtensionBlobUrl(message.blobUrl)) {
         URL.revokeObjectURL(message.blobUrl);
         for (const [id, job] of jobs) {
-          if (job.blobUrl === message.blobUrl) jobs.delete(id);
+          if (job.blobUrl === message.blobUrl) {
+            if (job.opfsName) {
+              void cleanupOpfsFile(job.opfsName);
+              job.opfsName = '';
+            }
+            jobs.delete(id);
+          }
         }
       }
       sendResponse({ ok: true });
       return false;
 
     case MSG.STATUS_QUERY:
-      sendToBackground({
-        type: MSG.JOB_SNAPSHOT,
+      sendResponse({
+        ok: true,
         jobs: [...jobs.values()].map(snapshotJob),
       });
-      sendResponse({ ok: true });
       return false;
 
     case MSG.ANCHOR_DOWNLOAD:
@@ -1299,6 +1769,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 window.addEventListener('pagehide', () => {
   for (const job of jobs.values()) {
     if (job.blobUrl) URL.revokeObjectURL(job.blobUrl);
+    if (job.opfsName) void cleanupOpfsFile(job.opfsName);
     job.controller.abort();
   }
   jobs.clear();

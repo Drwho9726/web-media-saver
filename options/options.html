@@ -136,17 +136,13 @@
             </tr>
             <tr>
               <td><code>declarativeNetRequest</code></td>
-              <td>Only during a Bilibili download, set the Bilibili Referer for media CDN requests
-                whose URL contains <code>upgcxcode</code> or <code>bilivideo</code>.</td>
-              <td>Does not block or redirect requests; the session rule is removed when no Bilibili
-                download is active and is not used for other sites.</td>
+              <td>During an active download, temporarily set the source page's Referer for extension-initiated media requests (and Bilibili CDN requests).</td>
+              <td>Does not block or redirect requests or alter normal page browsing; session rules are scoped to active downloads and removed when they finish or cancel.</td>
             </tr>
             <tr>
               <td><code>scripting</code></td>
-              <td>Only during a Bilibili download, execute one short fetch in the page context so the request uses
-                the page's existing login session.</td>
-              <td>Does not read/write the DOM, inject a persistent script or modify the page; only
-                <code>api.bilibili.com</code> nav/playurl paths are allowed.</td>
+              <td>When you open the popup or start a download, read visible <code>&lt;video&gt;</code>/<code>&lt;audio&gt;</code> HTTP(S) URLs and page title; during Bilibili downloads, run one short <code>fetch</code> in the page context.</td>
+              <td>Does not inject persistent content scripts, modify the DOM, or export cookies/form data.</td>
             </tr>
             <tr>
               <td><code>offscreen</code></td>

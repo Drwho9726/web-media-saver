@@ -2,6 +2,15 @@
 
 All notable changes to Web Media Saver are documented here.
 
+## v1.2.2 — 2026-12-15
+
+- **DASH quality selection & SegmentBase `sidx`**: list real DASH video representations with dimensions, bitrate and codec in the popup (`listDashQualities`), allow explicit selection, support single clear Period inside multi-Period MPDs, and parse ISO BMFF `sidx` boxes for `SegmentBase` range expansion.
+- **LL-HLS partial segments**: support `EXT-X-PART` in media playlists without duplicating published segments.
+- **OPFS muxing & adaptive throttling**: stream Mediabunny mux outputs through Origin Private File System (OPFS) temporary targets with stale-file cleanup, plus adaptive download concurrency and `Retry-After` jittered backoff.
+- **Per-job temporary Referer & job persistence**: scope temporary `declarativeNetRequest` Referer rules to active download hosts and persist job snapshots in `chrome.storage.session` (`wms:jobs:v1`) across Service Worker restarts.
+- **Popup UX & naming**: normalize page identity/readable titles (`cleanPageTitle`, `isOpaqueMediaName`), add Cancel All / job dismiss actions, clarify WeChat Channels share-link limitations in popup & `docs/SUPPORT.md`, and update permission documentation in `docs/PRIVACY.md` and `options/options.html`.
+- **Tests**: expanded to 78 unit tests covering DASH quality selection, `sidx` parsing, LL-HLS `EXT-X-PART`, page title/identity normalization, and E2E coverage.
+
 ## v1.2.1 — 2026-12-06
 
 - **HLS quality selector**: when a master exposes multiple real variants, the panel lists each one with actual resolution, bitrate and codec (for example `1920×1080 · 3.90 Mbps · VP9` vs `1920×1080 · 2.00 Mbps · H.264`). The selected variant key is passed to the downloader and matched exactly.

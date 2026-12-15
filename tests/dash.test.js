@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  listDashQualities,
   parseIsoDuration,
   parseMpd,
+  parseSidxBox,
   parseXml,
   selectDashTracks,
   substituteTemplate,
@@ -233,4 +235,67 @@ test('parseMpd rejects Representations without segment information and BaseURL',
       <Representation id="v" bandwidth="500000" width="640" height="360"/>
     </AdaptationSet>`);
   assert.throws(() => parseMpd(xml, MPD_URL), /no segment information/);
+});
+
+test('parseMpd applies presentationTimeOffset to duration-based $Time$ templates', () => {
+  const xml = mpd(`
+    <AdaptationSet contentType="video" mimeType="video/mp4" codecs="avc1.4d401e">
+      <SegmentTemplate timescale="1000" duration="2000" presentationTimeOffset="10000"
+        initialization="init.mp4" media="seg-$Time$.m4s"/>
+      <Representation id="v" bandwidth="500000" width="640" height="360"/>
+    </AdaptationSet>`);
+  const video = parseMpd(xml, MPD_URL).representations[0];
+  assert.deepEqual(
+    video.segments.map((segment) => segment.time),
+    [10000, 12000, 14000],
+  );
+  assert.equal(video.segments[0].url, 'https://cdn.example.com/path/seg-10000.m4s');
+});
+
+test('listDashQualities and selectDashTracks support explicit DASH representation selection', () => {
+  const xml = mpd(`
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="24000" duration="48000" initialization="$RepresentationID$/init.mp4" media="$RepresentationID$/$Number$.m4s"/>
+      <Representation id="vp9-1080" bandwidth="4000000" width="1920" height="1080" codecs="vp09.00.40.08"/>
+      <Representation id="avc-720" bandwidth="2000000" width="1280" height="720" codecs="avc1.640028"/>
+    </AdaptationSet>`);
+  const parsed = parseMpd(xml, MPD_URL);
+  const qualities = listDashQualities(parsed);
+  assert.equal(qualities.length, 2);
+  assert.equal(qualities[0].id, 'vp9-1080');
+  assert.match(qualities[0].label, /1920×1080/);
+  const chosen = selectDashTracks(parsed, 0, 'avc-720');
+  assert.equal(chosen.video.id, 'avc-720');
+});
+
+test('multi-Period MPD with a single clear playable Period is supported', () => {
+  const xml = `<MPD mediaPresentationDuration="PT6S">
+    <Period id="ad" duration="PT2S">
+      <AdaptationSet contentType="video">
+        <ContentProtection schemeIdUri="urn:uuid:EDEF8BA9-79D6-4ACE-A3C8-27DCD51D21ED"/>
+        <Representation id="ad-drm" bandwidth="1"><BaseURL>ad.mp4</BaseURL><SegmentBase/></Representation>
+      </AdaptationSet>
+    </Period>
+    <Period id="main" duration="PT4S">
+      <AdaptationSet contentType="video" mimeType="video/mp4" codecs="avc1.4d401e">
+        <Representation id="main-clear" bandwidth="1000000" width="1280" height="720"><BaseURL>main.mp4</BaseURL><SegmentBase/></Representation>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+  const selected = selectDashTracks(parseMpd(xml, MPD_URL));
+  assert.equal(selected.video.id, 'main-clear');
+});
+
+test('parseSidxBox extracts byte ranges from a flat ISO BMFF sidx box', () => {
+  const buf = new Uint8Array(44);
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, 44, false);
+  buf.set([0x73, 0x69, 0x64, 0x78], 4); // 'sidx'
+  view.setUint32(12, 1, false);
+  view.setUint32(16, 1000, false);
+  view.setUint32(24, 0, false); // first_offset
+  view.setUint16(30, 1, false); // reference_count
+  view.setUint32(32, 5000, false); // ref type 0, size 5000
+  view.setUint32(36, 2000, false);
+  assert.deepEqual(parseSidxBox(buf, 1400), [{ offset: 1400, length: 5000 }]);
 });
