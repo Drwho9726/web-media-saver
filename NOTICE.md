@@ -1,6 +1,6 @@
 # 第三方组件、商标与许可说明
 
-本目录的代码使用 [MIT License](LICENSE)。除 Chrome 扩展 API 外，仓库只额外打包了一个本地混流库 **Mediabunny**（见下文）。没有打包任何二进制、字体、图标素材或媒体文件，也没有运行时远程加载。
+本目录的自有代码使用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）。除 Chrome 扩展 API 外，仓库只额外打包了一个本地混流库 **Mediabunny**（见下文）。没有打包任何二进制、字体、图标素材或媒体文件，也没有运行时远程加载。
 
 ## 运行环境
 
@@ -22,7 +22,7 @@
 - 许可：Mozilla Public License 2.0，全文见 `vendor/mediabunny.LICENSE`
 - SHA256：`42d6f069c9a96836f97be3a93a5c4fdceb3695217e04a07bf345ae597c0dc9c4`
 - 用途：仅在 offscreen 文档中把下载到本地的视频轨/音频轨重新封装为一个 MP4；不参与网络请求，不上传数据。
-- MPL-2.0 是文件级弱 copyleft：本项目自己的代码仍为 MIT；该 vendored 文件及其修改（如有）继续适用 MPL-2.0。上游源代码可通过上述仓库获取。
+- MPL-2.0 是文件级弱 copyleft：本项目自己的代码适用 MITNC-1.0；该 vendored 文件及其修改（如有）继续适用 MPL-2.0。上游源代码可通过上述仓库获取。
 
 ## 独立实现声明
 

@@ -3,7 +3,7 @@
 [简体中文](README.md) | [English](README_EN.md)
 
 [![Chrome MV3](https://img.shields.io/badge/Chrome-MV3-2563eb)](manifest.json)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Privacy: local only](https://img.shields.io/badge/Privacy-local%20only-success)](docs/PRIVACY.md)
 
 一个独立、开源、纯本地的 Chrome 扩展：在网页已经请求过 HLS / DASH 播放列表、Bilibili playurl、YouTube HLS 或直链媒体后，把它们列出来并保存到本机。它覆盖 **Video DownloadHelper 类工具的核心“嗅探 → 选择 → 下载”工作流**，但不是其代码、品牌或服务的复制品（见 [NOTICE.md](NOTICE.md)）。
@@ -171,6 +171,6 @@ web-media-saver/
 ## 许可与商标
 
 
-代码使用 [MIT License](LICENSE)。DASH 本地混流使用随扩展打包的 [Mediabunny](https://github.com/Vanilagy/mediabunny) 1.66.5（MPL-2.0，见 [vendor/README.md](vendor/README.md) 和 [NOTICE.md](NOTICE.md)）。本项目与 Video DownloadHelper、Google、各流媒体平台均无关联，未获得其背书；相关名称和商标归各自权利人所有。
+自有代码使用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）。DASH 本地混流使用随扩展打包的 [Mediabunny](https://github.com/Vanilagy/mediabunny) 1.66.5（MPL-2.0，见 [vendor/README.md](vendor/README.md) 和 [NOTICE.md](NOTICE.md)）。本项目与 Video DownloadHelper、Google、各流媒体平台均无关联，未获得其背书；相关名称和商标归各自权利人所有。
 
 请只下载你有权保存的内容，并遵守目标网站的服务条款和版权要求。

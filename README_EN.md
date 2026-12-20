@@ -3,7 +3,7 @@
 [简体中文](README.md) | [English](README_EN.md)
 
 [![Chrome MV3](https://img.shields.io/badge/Chrome-MV3-2563eb)](manifest.json)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Privacy: local only](https://img.shields.io/badge/Privacy-local%20only-success)](docs/PRIVACY.md)
 
 An independent, open-source, local-only Chrome extension. Once a page has already requested an HLS/DASH playlist, a Bilibili playurl response, a YouTube HLS manifest or a direct media file, Web Media Saver lists it and saves it to your machine. It covers the core **detect → choose → download** workflow of tools like Video DownloadHelper, but it is not a copy of its code, brand, or services (see [NOTICE.md](NOTICE.md)).
@@ -170,6 +170,6 @@ Issues and PRs are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for developme
 
 ## License & trademarks
 
-Code is licensed under the [MIT License](LICENSE). Local DASH muxing uses [Mediabunny](https://github.com/Vanilagy/mediabunny) 1.66.5 (MPL-2.0), bundled with the extension; see [vendor/README.md](vendor/README.md) and [NOTICE.md](NOTICE.md). This project is not affiliated with Video DownloadHelper, Google, or any streaming service, and is not endorsed by them. Names and trademarks belong to their respective owners.
+First-party code is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`). Local DASH muxing uses [Mediabunny](https://github.com/Vanilagy/mediabunny) 1.66.5 (MPL-2.0), bundled with the extension; see [vendor/README.md](vendor/README.md) and [NOTICE.md](NOTICE.md). This project is not affiliated with Video DownloadHelper, Google, or any streaming service, and is not endorsed by them. Names and trademarks belong to their respective owners.
 
 Only download content you have the right to save, and follow each site's terms and copyright rules.
